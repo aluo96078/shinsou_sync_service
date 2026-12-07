@@ -134,6 +134,38 @@ func (r rawResp) cookie(name string) *http.Cookie {
 	return nil
 }
 
+// sessionCookie is the web session cookie of the response under either of its names (the test
+// server's public URL is https, so normally __Host-shinsou_session), nil when it is not set (or only
+// cleared).
+func (r rawResp) sessionCookie() *http.Cookie {
+	return r.live("__Host-shinsou_session", "shinsou_session")
+}
+
+// csrfCookie is the csrf cookie of the response under either name.
+func (r rawResp) csrfCookie() *http.Cookie { return r.live("__Host-shinsou_csrf", "shinsou_csrf") }
+
+// live returns the first of the cookies that is set with a value (not a clearing one).
+func (r rawResp) live(names ...string) *http.Cookie {
+	for _, n := range names {
+		for _, c := range r.Cookies {
+			if c.Name == n && c.Value != "" && c.MaxAge >= 0 {
+				return c
+			}
+		}
+	}
+	return nil
+}
+
+// cleared reports whether the response clears the cookie (an empty value, Max-Age 0 or less).
+func (r rawResp) cleared(name string) bool {
+	for _, c := range r.Cookies {
+		if c.Name == name && c.Value == "" && c.MaxAge < 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (r rawResp) errCode() string {
 	var ae apiError
 	_ = json.Unmarshal(r.Body, &ae)

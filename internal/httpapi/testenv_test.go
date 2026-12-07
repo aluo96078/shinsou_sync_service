@@ -171,11 +171,16 @@ type session struct {
 	AccessToken  string `json:"accessToken"`
 	RefreshToken string `json:"refreshToken"`
 	ExpiresAt    int64  `json:"accessTokenExpiresAt"`
+	GraceSeconds int    `json:"refreshGraceSeconds"`
+	AttemptIDs   bool   `json:"refreshAttemptIds"`
 	User         struct {
 		ID       string `json:"id"`
 		Username string `json:"username"`
 		Role     string `json:"role"`
 		Handle   string `json:"handle"`
+		// Encryption and Epoch are the account's end-to-end encryption state.
+		Encryption string `json:"encryption"`
+		Epoch      int    `json:"epoch"`
 	} `json:"user"`
 	Device struct {
 		ID           string `json:"id"`

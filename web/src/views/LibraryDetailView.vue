@@ -2,15 +2,17 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ApiError } from '@/api/client'
-import { getLibraryEntry, listCategories } from '@/api/endpoints'
 import type { Category, LibraryDetail } from '@/api/types'
 import CoverImage from '@/components/CoverImage.vue'
+import EncryptedGate from '@/components/EncryptedGate.vue'
 import ErrorNote from '@/components/ErrorNote.vue'
 import ShareDialog from '@/components/ShareDialog.vue'
 import UnverifiedNotice from '@/components/UnverifiedNotice.vue'
 import { packageLabel } from '@/lib/work'
 import { safeHttpUrl } from '@/lib/redirect'
+import { accountLocked } from '@/stores/e2ee'
 import { reviewsFeature, sharingFeature } from '@/stores/instance'
+import { getLibraryEntry, listCategories } from '@/stores/librarySource'
 import { errorMessage, formatDate, formatDateTime, formatNumber, formatPercent, t } from '@/i18n'
 
 const CHUNK = 200
@@ -46,6 +48,10 @@ function onShared(username: string): void {
 let seq = 0
 async function load(): Promise<void> {
   const mine = ++seq
+  if (accountLocked.value) {
+    loading.value = false
+    return
+  }
   loading.value = true
   error.value = null
   notFound.value = false
@@ -73,6 +79,9 @@ async function load(): Promise<void> {
 
 onMounted(load)
 watch(key, load)
+watch(accountLocked, (locked) => {
+  if (!locked) void load()
+})
 watch([filterText, readFilter, bookmarkedOnly], () => {
   visible.value = CHUNK
 })
@@ -116,7 +125,8 @@ function yesNo(v: boolean): string {
   <div>
     <p><RouterLink :to="{ name: 'library' }">← {{ $t('detail.back') }}</RouterLink></p>
 
-    <p v-if="loading" class="muted" role="status">{{ $t('app.loading') }}</p>
+    <EncryptedGate v-if="accountLocked" />
+    <p v-else-if="loading" class="muted" role="status">{{ $t('app.loading') }}</p>
     <UnverifiedNotice v-else-if="unverified" />
     <section v-else-if="notFound" class="empty-state">
       <p>{{ $t('detail.notFound') }}</p>

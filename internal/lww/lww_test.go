@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/aluo96078/shinsou_sync_service/internal/hlc"
@@ -164,4 +165,47 @@ func permute(n int, visit func([]int)) {
 		}
 	}
 	rec(0)
+}
+
+func TestMergeLimitEncryptedFieldsBytes(t *testing.T) {
+	big := json.RawMessage(`"` + strings.Repeat("a", 20*1024) + `"`)
+	clk := "1700000000000:0:d"
+	p := Push{Fields: map[string]json.RawMessage{"f": big}, Clocks: map[string]string{"f": clk}}
+	now := int64(1700000000000)
+	if _, r := Merge(nil, p, now); r != InvalidRecord {
+		t.Fatalf("20 KiB under the plaintext limit: %s", r)
+	}
+	if _, r := MergeEncrypted(nil, p, now); r != Applied {
+		t.Fatalf("20 KiB under the encrypted limit: %s", r)
+	}
+	huge := json.RawMessage(`"` + strings.Repeat("a", MaxEncryptedFieldsBytes) + `"`)
+	p.Fields["f"] = huge
+	if _, r := MergeEncrypted(nil, p, now); r != InvalidRecord {
+		t.Fatalf("over the encrypted limit: %s", r)
+	}
+}
+
+func TestMergeEncryptedIdentIsNotCounted(t *testing.T) {
+	now := int64(1700000000000)
+	clk := "1700000000000:0:d"
+	mk := func(n int, ident bool) Push {
+		p := Push{Fields: map[string]json.RawMessage{}, Clocks: map[string]string{}}
+		for i := 0; i < n; i++ {
+			name := "f" + strings.Repeat("a", i/26) + string(rune('a'+i%26))
+			p.Fields[name], p.Clocks[name] = json.RawMessage(`"v"`), clk
+		}
+		if ident {
+			p.Fields[IdentField], p.Clocks[IdentField] = json.RawMessage(`"v"`), clk
+		}
+		return p
+	}
+	if _, r := MergeEncrypted(nil, mk(64, true), now); r != Applied {
+		t.Fatalf("64 fields + ident: %s", r)
+	}
+	if _, r := MergeEncrypted(nil, mk(65, true), now); r != InvalidRecord {
+		t.Fatalf("65 fields + ident: %s", r)
+	}
+	if _, r := Merge(nil, mk(64, true), now); r != InvalidRecord {
+		t.Fatalf("a plaintext record counts ident: %s", r)
+	}
 }

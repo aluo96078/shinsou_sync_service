@@ -2,12 +2,13 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   adminDeleteUser,
+  adminRecoveryLink,
   adminListUsers,
   adminSignOutUser,
   adminUpdateUser,
 } from '@/api/endpoints'
 import { session } from '@/api/session'
-import type { AdminUser, AdminUserPatch, Role } from '@/api/types'
+import type { AdminUser, AdminUserPatch, RecoveryLink, Role } from '@/api/types'
 import AdminLayout from '@/components/AdminLayout.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import ErrorNote from '@/components/ErrorNote.vue'
@@ -106,9 +107,23 @@ async function confirmEdit(): Promise<void> {
 }
 
 // --- simple confirmed actions ------------------------------------------------------------------
-type Kind = 'suspend' | 'reactivate' | 'verify' | 'signout' | 'delete'
+type Kind = 'suspend' | 'reactivate' | 'verify' | 'signout' | 'delete' | 'recovery'
 const pending = ref<{ kind: Kind; user: AdminUser } | null>(null)
 const pendingAction = useAction()
+// The link is shown once, right after it is created; the token is not stored anywhere.
+const recovery = ref<{ username: string; link: RecoveryLink } | null>(null)
+const copied = ref(false)
+
+async function copyLink(): Promise<void> {
+  const url = recovery.value?.link.url
+  if (!url) return
+  try {
+    await navigator.clipboard.writeText(url)
+    copied.value = true
+  } catch {
+    copied.value = false
+  }
+}
 
 function ask(kind: Kind, user: AdminUser): void {
   pending.value = { kind, user }
@@ -128,6 +143,8 @@ const dialog = computed(() => {
       return { title: t('admin.users.verifyEmailTitle', { username }), message: p.user.email ?? '', label: t('admin.users.verifyEmail'), danger: false }
     case 'signout':
       return { title: t('admin.users.signOutTitle', { username }), message: t('admin.users.signOutBody'), label: t('admin.users.signOut'), danger: true }
+    case 'recovery':
+      return { title: t('admin.users.recoveryTitle', { username }), message: t('admin.users.recoveryBody'), label: t('admin.users.recoveryCreate'), danger: false }
     case 'delete':
       return { title: t('admin.users.deleteTitle', { username }), message: t('admin.users.deleteBody'), label: t('admin.users.delete'), danger: true }
   }
@@ -151,6 +168,10 @@ async function confirmPending(): Promise<void> {
       case 'signout':
         await adminSignOutUser(user.id)
         notice.value = t('admin.users.signedOut', { username: user.username })
+        break
+      case 'recovery':
+        recovery.value = { username: user.username, link: await adminRecoveryLink(user.id) }
+        copied.value = false
         break
       case 'delete':
         await adminDeleteUser(user.id)
@@ -226,6 +247,7 @@ async function confirmPending(): Promise<void> {
                 <button v-if="u.status === 'active'" type="button" class="btn btn-small" @click="ask('suspend', u)">{{ $t('admin.users.suspend') }}</button>
                 <button v-else type="button" class="btn btn-small" @click="ask('reactivate', u)">{{ $t('admin.users.reactivate') }}</button>
                 <button v-if="u.email && !u.emailVerified" type="button" class="btn btn-small" @click="ask('verify', u)">{{ $t('admin.users.verifyEmail') }}</button>
+                <button type="button" class="btn btn-small" @click="ask('recovery', u)">{{ $t('admin.users.recovery') }}</button>
                 <button type="button" class="btn btn-small" @click="ask('signout', u)">{{ $t('admin.users.signOut') }}</button>
                 <button type="button" class="btn btn-small btn-link-danger" @click="ask('delete', u)">{{ $t('admin.users.delete') }}</button>
               </div>
@@ -273,5 +295,17 @@ async function confirmPending(): Promise<void> {
       @confirm="confirmPending"
       @cancel="pending = null"
     />
+
+    <ConfirmDialog
+      :open="recovery !== null"
+      :title="$t('admin.users.recoveryReady', { username: recovery?.username ?? '' })"
+      :message="$t('admin.users.recoveryShownOnce', { when: recovery ? formatDateTime(recovery.link.expiresAt) : '' })"
+      :confirm-label="$t('common.close')"
+      @confirm="recovery = null"
+      @cancel="recovery = null"
+    >
+      <input v-if="recovery" type="text" readonly class="mono" :value="recovery.link.url" aria-label="URL" @focus="($event.target as HTMLInputElement).select()" />
+      <button type="button" class="btn btn-small" @click="copyLink">{{ copied ? $t('common.copied') : $t('common.copy') }}</button>
+    </ConfirmDialog>
   </AdminLayout>
 </template>

@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/google/uuid"
@@ -111,11 +112,14 @@ func jInt(col, name string) string {
 			then floor((%[1]s->>'%[2]s')::numeric)::bigint end) end)`, col, name)
 }
 
-// jFrac is a numeric field clamped to [0, 1].
+// jFrac is a numeric field clamped to [0, 1]. The range is checked in numeric first: a value too
+// small for a float8 (1e-324 is a legal number, and numeric -> float8 raises an error for it)
+// reads as 0, and one beyond +-1e15 as missing, before the cast happens.
 func jFrac(col, name string) string {
 	return fmt.Sprintf(`(case when jsonb_typeof(%[1]s->'%[2]s') = 'number' then
 		(case when (%[1]s->>'%[2]s')::numeric between -1e15 and 1e15
-			then greatest(0::float8, least(1::float8, (%[1]s->>'%[2]s')::numeric::float8)) end) end)`, col, name)
+			then (case when abs((%[1]s->>'%[2]s')::numeric) < 1e-300 then 0::float8
+				else greatest(0::float8, least(1::float8, (%[1]s->>'%[2]s')::numeric::float8)) end) end) end)`, col, name)
 }
 
 // jStrings are the string elements of an array field; other elements and non-arrays are dropped.
@@ -228,6 +232,25 @@ func scanItem(row pgx.Row) (Item, error) {
 	return it, err
 }
 
+// errEncrypted is 409 e2ee_account: the account is end-to-end encrypted, the server cannot read its library.
+func errEncrypted() *apierr.Error {
+	return apierr.New(http.StatusConflict, "e2ee_account", "this account is end-to-end encrypted; the server cannot read its library")
+}
+
+// requirePlaintext checks, inside the caller's snapshot, that the account is not encrypted. The
+// check and the library read are one snapshot, so a transition that commits in between cannot turn
+// the answer into an empty library or a 404 instead of 409 e2ee_account.
+func requirePlaintext(ctx context.Context, tx pgx.Tx, userID uuid.UUID) error {
+	var mode string
+	if err := tx.QueryRow(ctx, `select encryption from users where id = $1`, userID).Scan(&mode); err != nil {
+		return err
+	}
+	if mode != "none" {
+		return errEncrypted()
+	}
+	return nil
+}
+
 // List returns one page of entries.
 func (s *Service) List(ctx context.Context, userID uuid.UUID, q Query) (*Page, error) {
 	where, args := q.where()
@@ -238,6 +261,9 @@ func (s *Service) List(ctx context.Context, userID uuid.UUID, q Query) (*Page, e
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := requirePlaintext(ctx, tx, userID); err != nil {
+		return nil, err
+	}
 
 	all := append([]any{userID}, args...)
 	if err := tx.QueryRow(ctx, `with b as (`+base+`) select count(*) from b`+where, all...).Scan(&page.Total); err != nil {
@@ -269,6 +295,9 @@ func (s *Service) Get(ctx context.Context, userID uuid.UUID, key string) (*Detai
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := requirePlaintext(ctx, tx, userID); err != nil {
+		return nil, err
+	}
 
 	it, err := scanItem(tx.QueryRow(ctx, `with b as (`+baseSQL()+` and r.key = $2) select `+itemColumns+` from b`+unitCounts, userID, key))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -324,7 +353,15 @@ func (s *Service) Get(ctx context.Context, userID uuid.UUID, key string) (*Detai
 
 // Categories lists the live category records ordered by `order`, then name.
 func (s *Service) Categories(ctx context.Context, userID uuid.UUID) ([]Category, error) {
-	rows, err := s.pool.Query(ctx, `select key, coalesce(`+jText("fields", "name")+`, '') as name, coalesce(`+jInt("fields", "order")+`, 0) as ord
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := requirePlaintext(ctx, tx, userID); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `select key, coalesce(`+jText("fields", "name")+`, '') as name, coalesce(`+jInt("fields", "order")+`, 0) as ord
 		from sync_records where user_id = $1 and kind = 'category' and not is_deleted order by ord, name, key`, userID)
 	if err != nil {
 		return nil, err

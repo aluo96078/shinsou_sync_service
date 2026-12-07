@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"net/http"
 
 	"github.com/google/uuid"
@@ -40,6 +41,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		RefreshToken string `json:"refreshToken"`
+		// InstallationSecret binds the retry grace to the app installation (optional; absent or null:
+		// none). A refresh without it is an ordinary refresh that never gets the grace.
+		InstallationSecret json.RawMessage `json:"installationSecret"`
+		// RefreshAttemptID names this logical refresh attempt (optional; absent or null: none).
+		RefreshAttemptID json.RawMessage `json:"refreshAttemptId"`
 	}
 	if err := s.decodeJSON(w, r, maxSmallBody, &in); err != nil {
 		s.fail(w, r, err)
@@ -49,7 +55,19 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, apierr.Validation("refreshToken is required"))
 		return
 	}
-	t, err := s.auth.Refresh(r.Context(), in.RefreshToken)
+	var bind auth.RefreshBinding
+	secret, err := auth.ParseInstallationSecret(in.InstallationSecret)
+	if err == nil && secret != nil {
+		bind.SecretHash, err = auth.InstallationSecretHashBytes(*secret)
+	}
+	if err == nil {
+		bind.AttemptHash, err = auth.ParseRefreshAttemptID(in.RefreshAttemptID)
+	}
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	t, err := s.auth.Refresh(r.Context(), in.RefreshToken, bind)
 	if err != nil {
 		s.fail(w, r, err)
 		return

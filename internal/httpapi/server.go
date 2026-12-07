@@ -3,6 +3,9 @@ package httpapi
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"errors"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -10,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/aluo96078/shinsou_sync_service/internal/account"
@@ -17,6 +21,7 @@ import (
 	"github.com/aluo96078/shinsou_sync_service/internal/apierr"
 	"github.com/aluo96078/shinsou_sync_service/internal/auth"
 	"github.com/aluo96078/shinsou_sync_service/internal/config"
+	"github.com/aluo96078/shinsou_sync_service/internal/e2eesvc"
 	"github.com/aluo96078/shinsou_sync_service/internal/instance"
 	"github.com/aluo96078/shinsou_sync_service/internal/library"
 	"github.com/aluo96078/shinsou_sync_service/internal/mail"
@@ -47,6 +52,7 @@ type Server struct {
 	admin    *admin.Service
 	csrfKey  []byte
 
+	e2ee          *e2eesvc.Service
 	social        *social.Service
 	socialLimiter *Limiter
 	reviews       *reviews.Service
@@ -118,7 +124,29 @@ func New(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, log *slog.L
 		admin:       admin.New(pool, version, cfg.EmailAvailable()),
 		csrfKey:     csrfKey,
 	}
+	pullKey := hmac.New(sha256.New, csrfKey)
+	pullKey.Write([]byte("shx-pull-cursor/v2"))
+	s.sync.SetPullKey(pullKey.Sum(nil))
+	s.sync.SetE2EEPolicy(func(ctx context.Context, q syncsvc.Querier, lock bool) (bool, error) {
+		if lock {
+			tx, ok := q.(pgx.Tx)
+			if !ok {
+				return false, errors.New("httpapi: the policy lock needs a transaction")
+			}
+			if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock_shared($1)`, settings.E2EEPolicyLockKey); err != nil {
+				return false, err
+			}
+		}
+		v, err := live.Fresh(ctx, q)
+		return v.E2EE == config.E2EERequired, err
+	})
+	s.e2ee = e2eesvc.New(pool, hub, authSvc, s.sync, func(ctx context.Context, q auth.Reader) (e2eesvc.Policy, error) {
+		v, err := live.Fresh(ctx, q)
+		return e2eesvc.Policy{Mode: v.E2EE, Blinding: v.E2EEBlinding, Social: v.E2EESocial}, err
+	}, int64(cfg.E2EEStagingMaxBytes))
+	authSvc.SetPasskeyRemovedHook(e2eesvc.PasskeyRemoved)
 	s.social = social.New(pool, s.sync, func() bool { return live.Get().Sharing == config.SharingEnabled }, cfg.SharesPerDay)
+	s.social.SetAcceptGuard(s.e2ee.SocialCheckIn)
 	s.socialLimiter = NewLimiter(cfg.SocialRatePerMinute, cfg.SocialRateBurst)
 	s.reviews = reviews.New(pool,
 		func() bool { return live.Get().Reviews == config.Enabled },
@@ -135,6 +163,8 @@ func New(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, log *slog.L
 	mux.HandleFunc("POST /api/v1/auth/logout", s.authed(s.handleLogout))
 	mux.HandleFunc("GET /api/v1/me", s.authed(s.handleMe))
 	mux.HandleFunc("POST /api/v1/me/password", s.authed(s.handleChangePassword))
+	mux.HandleFunc("PUT /api/v1/me/password", s.authed(s.handleChangePassword))
+	mux.HandleFunc("DELETE /api/v1/me/password", s.authed(s.handleRemovePassword))
 	mux.HandleFunc("GET /api/v1/devices", s.authed(s.handleListDevices))
 	mux.HandleFunc("PATCH /api/v1/devices/{deviceId}", s.authed(s.handleRenameDevice))
 	mux.HandleFunc("DELETE /api/v1/devices/{deviceId}", s.authed(s.handleSignOutDevice))
@@ -153,13 +183,56 @@ func New(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, log *slog.L
 	mux.HandleFunc("POST /api/v1/web/refresh", s.limitAuth(s.handleWebRefresh))
 	mux.HandleFunc("POST /api/v1/web/logout", s.handleWebLogout)
 
+	// Passkeys (docs/spec/passkey.md).
+	mux.HandleFunc("POST /api/v1/auth/passkey/options", s.limitAuth(s.handlePasskeyLoginOptions))
+	mux.HandleFunc("POST /api/v1/auth/passkey/verify", s.limitAuth(s.handleAppPasskeyLogin))
+	mux.HandleFunc("POST /api/v1/auth/register/passkey/options", s.limitAuth(s.handlePasskeySignupOptions))
+	mux.HandleFunc("POST /api/v1/auth/register/passkey/verify", s.limitAuth(s.handleAppPasskeySignup))
+	mux.HandleFunc("POST /api/v1/auth/reauth/options", s.limitAuth(s.authed(s.handleReauthOptions)))
+	mux.HandleFunc("POST /api/v1/auth/reauth", s.limitAuth(s.authed(s.handleReauth)))
+	mux.HandleFunc("POST /api/v1/auth/recovery/redeem", s.limitAuth(s.handleRecoveryRedeem))
+	mux.HandleFunc("POST /api/v1/web/passkey/options", s.limitAuth(s.webOrigin(s.handlePasskeyLoginOptions)))
+	mux.HandleFunc("POST /api/v1/web/passkey/verify", s.limitAuth(s.webOrigin(s.handleWebPasskeyLogin)))
+	mux.HandleFunc("POST /api/v1/web/register/passkey/options", s.limitAuth(s.webOrigin(s.handlePasskeySignupOptions)))
+	mux.HandleFunc("POST /api/v1/web/register/passkey/verify", s.limitAuth(s.webOrigin(s.handleWebPasskeySignup)))
+	mux.HandleFunc("POST /api/v1/web/reauth/options", s.limitAuth(s.webOrigin(s.authed(s.handleReauthOptions))))
+	mux.HandleFunc("POST /api/v1/web/reauth", s.limitAuth(s.webOrigin(s.authed(s.handleReauth))))
+	mux.HandleFunc("POST /api/v1/web/app-auth/complete", s.limitAuth(s.webOrigin(s.authed(s.handleAppAuthComplete))))
+	mux.HandleFunc("POST /api/v1/auth/app/token", s.limitAuth(s.handleAppToken))
+	mux.HandleFunc("POST /api/v1/me/passkeys/register/options", s.authed(s.handlePasskeyRegisterOptions))
+	mux.HandleFunc("POST /api/v1/me/passkeys/register/verify", s.authed(s.handlePasskeyRegisterVerify))
+	mux.HandleFunc("GET /api/v1/me/passkeys", s.authed(s.handleListPasskeys))
+	mux.HandleFunc("PATCH /api/v1/me/passkeys/{passkeyId}", s.authed(s.handleRenamePasskey))
+	mux.HandleFunc("DELETE /api/v1/me/passkeys/{passkeyId}", s.authed(s.handleDeletePasskey))
+	if len(cfg.AndroidAppFingerprints) > 0 {
+		mux.HandleFunc("GET /.well-known/assetlinks.json", s.handleAssetLinks)
+	}
+
+	// End-to-end encryption (docs/spec/e2ee.md section 10).
+	mux.HandleFunc("GET /api/v1/me/e2ee", s.authed(s.handleE2EEGet))
+	mux.HandleFunc("PUT /api/v1/me/e2ee/keyring", s.authed(s.handlePutKeyring))
+	mux.HandleFunc("POST /api/v1/me/e2ee/transitions", s.authed(s.handleStartTransition))
+	mux.HandleFunc("GET /api/v1/me/e2ee/transitions/{transitionId}", s.authed(s.handleGetTransition))
+	mux.HandleFunc("GET /api/v1/me/e2ee/transitions/{transitionId}/source", s.authed(s.handleTransitionSource))
+	mux.HandleFunc("POST /api/v1/me/e2ee/transitions/{transitionId}/records", s.authed(s.handleStageRecords))
+	mux.HandleFunc("POST /api/v1/me/e2ee/transitions/{transitionId}/commit", s.authed(s.handleCommitTransition))
+	mux.HandleFunc("DELETE /api/v1/me/e2ee/transitions/{transitionId}", s.authed(s.handleAbortTransition))
+	mux.HandleFunc("POST /api/v1/me/e2ee/reset", s.authed(s.handleReset))
+	mux.HandleFunc("POST /api/v1/me/e2ee/handoffs", s.authed(s.handleCreateHandoff))
+	mux.HandleFunc("GET /api/v1/me/e2ee/handoffs", s.authed(s.handleListHandoffs))
+	mux.HandleFunc("POST /api/v1/me/e2ee/handoffs/{handoffId}/deliver", s.authed(s.handleDeliverHandoff))
+	mux.HandleFunc("GET /api/v1/me/e2ee/handoffs/{handoffId}", s.authed(s.handlePollHandoff))
+	mux.HandleFunc("POST /api/v1/works/disclose", s.verified(s.limitSocial(s.handleDisclose)))
+	mux.HandleFunc("GET /api/v1/me/disclosures", s.verified(s.handleListDisclosures))
+	mux.HandleFunc("DELETE /api/v1/me/disclosures/{hash}", s.verified(s.handleRevokeDisclosure))
+
 	mux.HandleFunc("POST /api/v1/sync/push", s.verified(s.handlePush))
 	mux.HandleFunc("GET /api/v1/sync/changes", s.verified(s.handleChanges))
 	mux.HandleFunc("GET /api/v1/sync/stream", s.handleStream)
 
-	mux.HandleFunc("GET /api/v1/library", s.verified(s.handleLibraryList))
-	mux.HandleFunc("GET /api/v1/library/{key}", s.verified(s.handleLibraryGet))
-	mux.HandleFunc("GET /api/v1/categories", s.verified(s.handleCategories))
+	mux.HandleFunc("GET /api/v1/library", s.verified(s.plaintextOnly(s.handleLibraryList)))
+	mux.HandleFunc("GET /api/v1/library/{key}", s.verified(s.plaintextOnly(s.handleLibraryGet)))
+	mux.HandleFunc("GET /api/v1/categories", s.verified(s.plaintextOnly(s.handleCategories)))
 
 	mux.HandleFunc("GET /api/v1/users", s.verified(s.limitSocial(s.handleSearchUsers)))
 	mux.HandleFunc("GET /api/v1/me/following", s.verified(s.userList(func(sv *social.Service, r *http.Request, me uuid.UUID, off, lim int) (*social.UserPage, error) {
@@ -186,28 +259,26 @@ func New(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, log *slog.L
 	mux.HandleFunc("GET /api/v1/me/sharing", s.verified(s.handleGetSharing))
 	mux.HandleFunc("PUT /api/v1/me/sharing", s.verified(s.handlePutSharing))
 	mux.HandleFunc("GET /api/v1/shares", s.sharing(s.handleListShares))
-	mux.HandleFunc("POST /api/v1/shares", s.sharing(s.limitSocial(s.handleCreateShare)))
+	mux.HandleFunc("POST /api/v1/shares", s.sharing(s.socialWrite(s.limitSocial(s.handleCreateShare))))
 	mux.HandleFunc("GET /api/v1/shares/summary", s.sharing(s.handleShareSummary))
-	mux.HandleFunc("DELETE /api/v1/shares/{shareId}", s.sharing(s.handleDeleteShare))
-	mux.HandleFunc("POST /api/v1/shares/{shareId}/accept", s.sharing(s.shareAction(func(sv *social.Service, r *http.Request, me, id uuid.UUID) (*social.Share, error) {
-		return sv.Accept(r.Context(), me, id)
-	})))
-	mux.HandleFunc("POST /api/v1/shares/{shareId}/dismiss", s.sharing(s.shareAction(func(sv *social.Service, r *http.Request, me, id uuid.UUID) (*social.Share, error) {
+	mux.HandleFunc("DELETE /api/v1/shares/{shareId}", s.sharing(s.socialWrite(s.handleDeleteShare)))
+	mux.HandleFunc("POST /api/v1/shares/{shareId}/accept", s.sharing(s.socialWrite(s.handleAcceptShare)))
+	mux.HandleFunc("POST /api/v1/shares/{shareId}/dismiss", s.sharing(s.socialWrite(s.shareAction(func(sv *social.Service, r *http.Request, me, id uuid.UUID) (*social.Share, error) {
 		return sv.Dismiss(r.Context(), me, id)
-	})))
+	}))))
 
 	mux.HandleFunc("GET /api/v1/works/{hash}", s.reviewsPublic(s.handleWork))
 	mux.HandleFunc("GET /api/v1/works/{hash}/reviews", s.reviewsPublic(s.handleWorkReviews))
-	mux.HandleFunc("PUT /api/v1/works/{hash}/review", s.reviewing(s.limitSocial(s.handlePutReview)))
-	mux.HandleFunc("DELETE /api/v1/works/{hash}/review", s.reviewing(s.handleDeleteReview))
+	mux.HandleFunc("PUT /api/v1/works/{hash}/review", s.reviewing(s.socialWrite(s.limitSocial(s.handlePutReview))))
+	mux.HandleFunc("DELETE /api/v1/works/{hash}/review", s.reviewing(s.socialWrite(s.handleDeleteReview)))
 	mux.HandleFunc("GET /api/v1/me/reviews", s.reviewing(s.handleMyReviews))
-	mux.HandleFunc("PUT /api/v1/reviews/{reviewId}/helpful", s.reviewing(s.limitSocial(s.handleHelpful(true))))
-	mux.HandleFunc("DELETE /api/v1/reviews/{reviewId}/helpful", s.reviewing(s.handleHelpful(false)))
+	mux.HandleFunc("PUT /api/v1/reviews/{reviewId}/helpful", s.reviewing(s.socialWrite(s.limitSocial(s.handleHelpful(true)))))
+	mux.HandleFunc("DELETE /api/v1/reviews/{reviewId}/helpful", s.reviewing(s.socialWrite(s.handleHelpful(false))))
 	mux.HandleFunc("GET /api/v1/reviews/{reviewId}/replies", s.reviewsPublic(s.handleReplies))
-	mux.HandleFunc("POST /api/v1/reviews/{reviewId}/replies", s.reviewing(s.limitSocial(s.handleCreateReply)))
-	mux.HandleFunc("DELETE /api/v1/replies/{replyId}", s.reviewing(s.handleDeleteReply))
-	mux.HandleFunc("POST /api/v1/reviews/{reviewId}/report", s.reviewing(s.limitSocial(s.handleReport(false))))
-	mux.HandleFunc("POST /api/v1/replies/{replyId}/report", s.reviewing(s.limitSocial(s.handleReport(true))))
+	mux.HandleFunc("POST /api/v1/reviews/{reviewId}/replies", s.reviewing(s.socialWrite(s.limitSocial(s.handleCreateReply))))
+	mux.HandleFunc("DELETE /api/v1/replies/{replyId}", s.reviewing(s.socialWrite(s.handleDeleteReply)))
+	mux.HandleFunc("POST /api/v1/reviews/{reviewId}/report", s.reviewing(s.socialWrite(s.limitSocial(s.handleReport(false)))))
+	mux.HandleFunc("POST /api/v1/replies/{replyId}/report", s.reviewing(s.socialWrite(s.limitSocial(s.handleReport(true)))))
 
 	mux.HandleFunc("GET /api/v1/mod/reports", s.moderator(s.handleModReports))
 	mux.HandleFunc("POST /api/v1/mod/reports/{reportId}/resolve", s.moderator(s.handleModResolve))
@@ -227,6 +298,8 @@ func New(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, log *slog.L
 	mux.HandleFunc("PATCH /api/v1/admin/users/{userId}", s.adminOnly(s.handleAdminUpdateUser))
 	mux.HandleFunc("DELETE /api/v1/admin/users/{userId}", s.adminOnly(s.handleAdminDeleteUser))
 	mux.HandleFunc("POST /api/v1/admin/users/{userId}/sign-out", s.adminOnly(s.handleAdminSignOutUser))
+	mux.HandleFunc("POST /api/v1/admin/users/{userId}/recovery-link", s.adminOnly(s.handleAdminRecoveryLink))
+	mux.HandleFunc("POST /api/v1/admin/passkeys/rp-id/accept", s.adminOnly(s.handleAdminAcceptRPID))
 	mux.HandleFunc("GET /api/v1/admin/invites", s.adminOnly(s.handleAdminListInvites))
 	mux.HandleFunc("POST /api/v1/admin/invites", s.adminOnly(s.handleAdminCreateInvite))
 	mux.HandleFunc("DELETE /api/v1/admin/invites/{inviteId}", s.adminOnly(s.handleAdminDeleteInvite))
@@ -239,6 +312,7 @@ func New(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, log *slog.L
 		root = spaFallback(mux, newSPA(o.webFS))
 	}
 	s.handler = s.wrap(root)
+	authSvc.CheckRPID(ctx, log)
 	return s, nil
 }
 
@@ -322,3 +396,6 @@ func (s *Server) adminOnly(h principalHandler) http.HandlerFunc {
 		h(w, r, p)
 	})
 }
+
+// SetSyncClock replaces the clock of the sync service; tests use it to expire full-pull cursors.
+func (s *Server) SetSyncClock(f func() time.Time) { s.sync.SetClock(f) }

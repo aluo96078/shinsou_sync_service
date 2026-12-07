@@ -1,13 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ApiError } from '@/api/client'
-import { listCategories, listLibrary, type LibraryQuery } from '@/api/endpoints'
+import type { LibraryQuery } from '@/api/endpoints'
 import type { Category, LibraryItem } from '@/api/types'
 import CoverImage from '@/components/CoverImage.vue'
+import EncryptedGate from '@/components/EncryptedGate.vue'
 import ErrorNote from '@/components/ErrorNote.vue'
 import UnverifiedNotice from '@/components/UnverifiedNotice.vue'
 import { errorMessage, formatNumber, formatPercent, t } from '@/i18n'
+import { useLibraryFilters } from '@/lib/libraryFilters'
+import { accountLocked, accountUnlocked, encrypted, lockVault, searchContext, syncSnapshot } from '@/stores/e2ee'
+import { listCategories, listLibrary } from '@/stores/librarySource'
 
 const PAGE_SIZE = 48
 type Sort = NonNullable<LibraryQuery['sort']>
@@ -21,8 +25,13 @@ function first(v: unknown): string {
   return typeof x === 'string' ? x : ''
 }
 
-const q = computed(() => first(route.query.q))
-const category = computed(() => first(route.query.category))
+// 加密帳號的搜尋字與分類只留在分頁記憶體，不寫進網址（見 lib/libraryFilters.ts）。
+const { q, category, setQuery, scheduleQuery, cancelScheduled, scrubUrl, clear } = useLibraryFilters(
+  route,
+  router,
+  () => encrypted.value,
+  searchContext,
+)
 const sort = computed<Sort>(() => {
   const s = first(route.query.sort)
   return (SORTS as readonly string[]).includes(s) ? (s as Sort) : 'recent'
@@ -41,26 +50,15 @@ const categories = ref<Category[]>([])
 
 let seq = 0
 
-function setQuery(patch: Record<string, string | undefined>): void {
-  const next: LocationQueryRaw = { ...route.query, ...patch }
-  for (const k of Object.keys(next)) if (next[k] === undefined || next[k] === '') delete next[k]
-  void router.replace({ query: next })
-}
-
-let debounceTimer: ReturnType<typeof setTimeout> | null = null
+// debounce 與鎖定／換帳號／改模式的取消邏輯在 useLibraryFilters（scheduleQuery）。
 watch(searchText, (v) => {
-  if (debounceTimer) clearTimeout(debounceTimer)
-  debounceTimer = setTimeout(() => {
-    if (v.trim() !== q.value) setQuery({ q: v.trim() })
-  }, 300)
+  scheduleQuery({ q: v.trim() })
 })
 // Keep the box in step with back/forward navigation.
 watch(q, (v) => {
   if (v !== searchText.value.trim()) searchText.value = v
 })
-onBeforeUnmount(() => {
-  if (debounceTimer) clearTimeout(debounceTimer)
-})
+onBeforeUnmount(cancelScheduled)
 
 function currentQuery(offset: number): LibraryQuery {
   const query: LibraryQuery = { sort: sort.value, offset, limit: PAGE_SIZE }
@@ -87,6 +85,11 @@ async function load(append: boolean): Promise<void> {
       unverified.value = true
       items.value = []
       total.value = 0
+    } else if (e instanceof ApiError && e.code === 'e2ee_account' && accountLocked.value) {
+      // The account became encrypted elsewhere; librarySource re-read /me/e2ee, so the unlock
+      // screen is what to show, not an error.
+      items.value = []
+      total.value = 0
     } else {
       error.value = errorMessage(e)
     }
@@ -106,15 +109,43 @@ async function loadCategories(): Promise<void> {
   }
 }
 
-watch([q, category, sort, showArchived], () => void load(false))
-onMounted(() => {
+// An encrypted account is read from the decrypted snapshot (stores/librarySource.ts); it can only
+// be shown while this tab holds the key.
+async function start(): Promise<void> {
+  if (accountLocked.value) {
+    loading.value = false
+    return
+  }
+  if (accountUnlocked.value) {
+    try {
+      await syncSnapshot()
+    } catch (e) {
+      error.value = errorMessage(e)
+    }
+  }
   void load(false)
   void loadCategories()
+}
+
+watch([q, category, sort, showArchived], () => {
+  if (!accountLocked.value) void load(false)
+})
+watch(accountLocked, (locked) => {
+  if (locked) {
+    items.value = []
+    total.value = 0
+  } else {
+    void start()
+  }
+})
+onMounted(() => {
+  scrubUrl()
+  void start()
 })
 
 function clearFilters(): void {
   searchText.value = ''
-  void router.replace({ query: sort.value === 'recent' ? {} : { sort: sort.value } })
+  clear(sort.value === 'recent' ? {} : { sort: sort.value })
 }
 
 function ratio(item: LibraryItem): number | null {
@@ -130,12 +161,14 @@ function author(item: LibraryItem): string {
   <div>
     <div class="page-head">
       <h1>{{ $t('library.title') }}</h1>
-      <span v-if="!unverified && !loading && !error" class="muted" aria-live="polite">
+      <span v-if="!accountLocked && !unverified && !loading && !error" class="muted" aria-live="polite">
         {{ $t('library.total', { total: formatNumber(total) }) }}
       </span>
+      <button v-if="accountUnlocked" type="button" class="btn btn-small" @click="lockVault">{{ $t('e2ee.lock') }}</button>
     </div>
 
-    <UnverifiedNotice v-if="unverified" />
+    <EncryptedGate v-if="accountLocked" />
+    <UnverifiedNotice v-else-if="unverified" />
 
     <template v-else>
       <form class="filters" role="search" @submit.prevent>

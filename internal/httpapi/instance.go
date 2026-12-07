@@ -22,11 +22,31 @@ type instanceInfo struct {
 	Contact           *string `json:"contact"`
 	SetupPending      bool    `json:"setupPending"`
 	Features          struct {
-		Sharing         bool `json:"sharing"`
-		Reviews         bool `json:"reviews"`
-		VisitorBrowsing bool `json:"visitorBrowsing"`
-		Email           bool `json:"email"`
+		Sharing         bool        `json:"sharing"`
+		Reviews         bool        `json:"reviews"`
+		VisitorBrowsing bool        `json:"visitorBrowsing"`
+		Email           bool        `json:"email"`
+		Passkeys        bool        `json:"passkeys"`
+		Passwordless    bool        `json:"passwordless"`
+		E2EE            e2eeFeature `json:"e2ee"`
 	} `json:"features"`
+	// AuthMethods lists how an account can sign in here: "password" and, while passkeys work,
+	// "passkey".
+	AuthMethods []string `json:"authMethods"`
+	// AppAuth tells the app where the browser hand-off lives (docs/spec/passkey.md section 10).
+	AppAuth appAuthInfo `json:"appAuth"`
+}
+
+type appAuthInfo struct {
+	AuthorizePath string `json:"authorizePath"`
+	TokenPath     string `json:"tokenPath"`
+}
+
+// e2eeFeature is features.e2ee: the instance's end-to-end encryption policy.
+type e2eeFeature struct {
+	Mode     string `json:"mode"`
+	Blinding string `json:"blinding"`
+	Social   string `json:"social"`
 }
 
 type apiVers struct {
@@ -58,6 +78,13 @@ func (s *Server) handleInstance(w http.ResponseWriter, r *http.Request) {
 	info.Features.Sharing = v.Sharing == config.SharingEnabled
 	info.Features.Reviews = v.Reviews == config.Enabled
 	info.Features.VisitorBrowsing = info.Features.Reviews && v.VisitorBrowsing == config.Enabled
+	info.Features.Passkeys, info.Features.Passwordless = s.auth.Features()
+	info.Features.E2EE = e2eeFeature{Mode: v.E2EE, Blinding: v.E2EEBlinding, Social: v.E2EESocial}
+	info.AppAuth = appAuthInfo{AuthorizePath: "/app-auth", TokenPath: "/api/v1/auth/app/token"}
+	info.AuthMethods = []string{"password"}
+	if info.Features.Passkeys {
+		info.AuthMethods = append(info.AuthMethods, "passkey")
+	}
 	has, err := instance.HasAdmin(r.Context(), s.pool)
 	if err != nil {
 		s.fail(w, r, err)

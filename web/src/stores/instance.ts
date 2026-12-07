@@ -29,6 +29,9 @@ export const reviewsFeature = computed(() => instance.value?.features?.reviews =
 export const visitorBrowsingFeature = computed(
   () => reviewsFeature.value && instance.value?.features?.visitorBrowsing === true,
 )
+export const passkeysFeature = computed(() => instance.value?.features?.passkeys === true)
+export const passwordlessFeature = computed(() => instance.value?.features?.passwordless === true)
+export const e2eePolicy = computed(() => instance.value?.features?.e2ee ?? null)
 export const registrationMode = computed(() => instance.value?.registration ?? 'open')
 export const verificationPolicy = computed(() => instance.value?.emailVerification ?? 'disabled')
 /** Whether the register page should be offered. */

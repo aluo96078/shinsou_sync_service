@@ -7,6 +7,7 @@
 //	shinsou-server admin create-invite [--max-uses N] [--expires 168h]
 //	shinsou-server admin set-role <username> <user|moderator|admin>
 //	shinsou-server admin reset-setup-code
+//	shinsou-server admin recovery-link <username>
 //	shinsou-server version
 package main
 
@@ -25,8 +26,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
+
+	"github.com/aluo96078/shinsou_sync_service/internal/auth"
 	"github.com/aluo96078/shinsou_sync_service/internal/config"
 	"github.com/aluo96078/shinsou_sync_service/internal/db"
+	"github.com/aluo96078/shinsou_sync_service/internal/e2eesvc"
 	"github.com/aluo96078/shinsou_sync_service/internal/httpapi"
 	"github.com/aluo96078/shinsou_sync_service/internal/instance"
 	"github.com/aluo96078/shinsou_sync_service/internal/jobs"
@@ -140,6 +145,10 @@ func serve(args []string, stderr io.Writer) error {
 		BatchRetention:     cfg.BatchRetention,
 		// Expired mail tokens stay for a week before they are purged.
 		EmailTokenRetention: 7 * 24 * time.Hour,
+		RefreshGrace:        cfg.RefreshGrace,
+		WebSessionIdle:      cfg.WebSessionIdle,
+		// A closed E2EE transition can be queried for 30 days (docs/spec/e2ee.md section 10.3.2).
+		TransitionRetention: e2eesvc.TransitionRetention,
 	}, log)
 	go runner.Run(ctx)
 
@@ -173,7 +182,7 @@ func serve(args []string, stderr io.Writer) error {
 
 func admin(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("admin: want create-invite, set-role or reset-setup-code")
+		return errors.New("admin: want create-invite, set-role, reset-setup-code or recovery-link")
 	}
 	cfg, err := loadConfig()
 	if err != nil {
@@ -207,6 +216,20 @@ func admin(args []string, stdout io.Writer) error {
 			return err
 		}
 		fmt.Fprintf(stdout, "%s is now %s\n", args[1], args[2])
+	case "recovery-link":
+		if len(args) != 2 {
+			return errors.New("usage: admin recovery-link <username>")
+		}
+		token, _, exp, err := auth.IssueRecoveryToken(ctx, pool, uuid.Nil, args[1], nil)
+		if err != nil {
+			return err
+		}
+		if cfg.PublicURL != "" {
+			fmt.Fprintln(stdout, auth.RecoveryURL(cfg.PublicURL, token))
+		} else {
+			fmt.Fprintln(stdout, token)
+		}
+		fmt.Fprintf(stdout, "valid until %s; it sets a new password, signs the account out everywhere and works once\n", exp.Format(time.RFC3339))
 	case "reset-setup-code":
 		code, err := instance.ResetSetupCode(ctx, pool)
 		if err != nil {

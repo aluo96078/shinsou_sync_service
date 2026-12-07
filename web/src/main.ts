@@ -1,3 +1,5 @@
+// Must come first: it takes the hand-off's device parameter out of the address before the router reads it.
+import './lib/handoffCapture'
 import { createApp } from 'vue'
 import App from './App.vue'
 import { router, loginLocation } from './router'

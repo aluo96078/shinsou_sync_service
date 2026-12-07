@@ -10,6 +10,7 @@ import (
 	"github.com/aluo96078/shinsou_sync_service/internal/admin"
 	"github.com/aluo96078/shinsou_sync_service/internal/apierr"
 	"github.com/aluo96078/shinsou_sync_service/internal/auth"
+	"github.com/aluo96078/shinsou_sync_service/internal/config"
 	"github.com/aluo96078/shinsou_sync_service/internal/settings"
 )
 
@@ -19,6 +20,15 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request, _ *
 		s.fail(w, r, err)
 		return
 	}
+	stored, changed, err := s.auth.RPStatus(r.Context())
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	o.Passkeys.Enabled = s.settings.Get().Passkeys == config.Enabled
+	o.Passkeys.Available = s.auth.RPUnavailableReason() == ""
+	o.Passkeys.Unavailable = s.auth.RPUnavailableReason()
+	o.Passkeys.RPID, o.Passkeys.StoredRPID, o.Passkeys.RPIDChanged = s.auth.RPID(), stored, changed
 	writeJSON(w, http.StatusOK, o)
 }
 
@@ -140,6 +150,11 @@ type settingsValues struct {
 	Sharing           string  `json:"sharing"`
 	Reviews           string  `json:"reviews"`
 	VisitorBrowsing   string  `json:"visitorBrowsing"`
+	Passkeys          string  `json:"passkeys"`
+	Passwordless      string  `json:"passwordless"`
+	E2EE              string  `json:"e2ee"`
+	E2EEBlinding      string  `json:"e2eeBlinding"`
+	E2EESocial        string  `json:"e2eeSocial"`
 	TermsURL          *string `json:"termsUrl"`
 	PrivacyURL        *string `json:"privacyUrl"`
 	Contact           *string `json:"contact"`
@@ -147,7 +162,8 @@ type settingsValues struct {
 
 func toSettingsValues(v settings.Values) settingsValues {
 	return settingsValues{Name: v.Name, Description: v.Description, Registration: v.Registration, EmailVerification: v.EmailVerification,
-		Sharing: v.Sharing, Reviews: v.Reviews, VisitorBrowsing: v.VisitorBrowsing, TermsURL: nilIfEmpty(v.TermsURL), PrivacyURL: nilIfEmpty(v.PrivacyURL), Contact: nilIfEmpty(v.Contact)}
+		Sharing: v.Sharing, Reviews: v.Reviews, VisitorBrowsing: v.VisitorBrowsing, Passkeys: v.Passkeys, Passwordless: v.Passwordless,
+		E2EE: v.E2EE, E2EEBlinding: v.E2EEBlinding, E2EESocial: v.E2EESocial, TermsURL: nilIfEmpty(v.TermsURL), PrivacyURL: nilIfEmpty(v.PrivacyURL), Contact: nilIfEmpty(v.Contact)}
 }
 
 func (s *Server) writeSettings(w http.ResponseWriter) {
@@ -173,7 +189,20 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		s.fail(w, r, err)
 		return
 	}
-	if err := s.settings.Patch(r.Context(), p.UserID, patch); err != nil {
+	// confirm and force are not settings: they acknowledge the warnings of a risky change.
+	var opts settings.PatchOptions
+	for key, dst := range map[string]*bool{"confirm": &opts.Confirm, "force": &opts.Force} {
+		raw, ok := patch[key]
+		if !ok {
+			continue
+		}
+		if err := json.Unmarshal(raw, dst); err != nil {
+			s.fail(w, r, apierr.Validation(key+" must be a boolean"))
+			return
+		}
+		delete(patch, key)
+	}
+	if err := s.settings.PatchWith(r.Context(), p.UserID, patch, opts); err != nil {
 		s.fail(w, r, err)
 		return
 	}

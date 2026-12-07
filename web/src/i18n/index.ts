@@ -1,6 +1,9 @@
 import { computed, ref } from 'vue'
 import type { ErrorCode } from '@/api/types'
 import { ApiError } from '@/api/client'
+import { E2eeError } from '@/e2ee/errors'
+import { LeaseTimeoutError } from '@/lib/leaseLock'
+import { PasskeyError } from '@/lib/passkeyError'
 import { en } from './en'
 import { zhHant, type MessageKey } from './zh-Hant'
 
@@ -90,6 +93,12 @@ export function errorMessage(err: unknown): string {
       return text
     }
     return err.message || t('error.unknown')
+  }
+  if (err instanceof LeaseTimeoutError) return t('error.lease_timeout')
+  if (err instanceof PasskeyError) return t(`passkey.err.${err.reason}`)
+  if (err instanceof E2eeError) {
+    const key = `e2ee.err.${err.code}`
+    return hasMessage(key) ? t(key) : t('error.unknown')
   }
   return t('error.unknown')
 }

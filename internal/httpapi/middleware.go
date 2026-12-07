@@ -123,6 +123,15 @@ func (s *Server) wrap(next http.Handler) http.Handler {
 		}()
 
 		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
+			// The settings cache is brought up to date at the start of every request; it serves the
+			// display endpoints and the feature toggles. Decisions about E2EE and its policy read the
+			// settings rows themselves inside their own transaction, so a failure here only leaves the
+			// cache as it was.
+			if err := s.settings.Refresh(r.Context()); err != nil {
+				s.log.Warn("refreshing the settings cache", "error", err)
+			}
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
 			if v := r.Header.Get("Shinsou-Api-Version"); v != "" && v != "1" {
 				writeAPIError(w, apierr.New(http.StatusUpgradeRequired, "unsupported_api_version",
 					"this server speaks Shinsou API version 1; update the app or the server"))

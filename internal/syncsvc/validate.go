@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/aluo96078/shinsou_sync_service/internal/apierr"
+	"github.com/aluo96078/shinsou_sync_service/internal/lww"
 	"github.com/aluo96078/shinsou_sync_service/internal/workkey"
 	"net/http"
 )
@@ -96,6 +97,12 @@ func validURL(s string, httpsOnly bool) bool {
 // rejects the \u0000 escape and unpaired surrogate escapes, which would otherwise surface as a
 // database error for the whole batch.
 func jsonSafe(raw []byte) bool {
+	if !utf8.Valid(raw) {
+		return false // jsonb refuses invalid UTF-8 (a whole batch would fail); Go would silently rewrite it
+	}
+	if !lww.ValidValue(raw) {
+		return false
+	}
 	for i := 0; i < len(raw); i++ {
 		if raw[i] != '\\' {
 			continue

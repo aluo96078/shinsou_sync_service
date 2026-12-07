@@ -12,6 +12,12 @@ info:
     password reset and the administration endpoints, work sharing between accounts, and work
     reviews with their moderation tools (docs/spec/reviews.md).
 
+    Passkeys (WebAuthn), sign-in and registration with a passkey only, recent-reauth and the
+    administrator's recovery links are described in docs/spec/passkey.md.
+
+    End-to-end encryption (account modes, keyring, transitions, device hand-off, disclosures and the
+    `Shinsou-E2EE: 1` header of the sync endpoints) is specified in docs/spec/e2ee.md.
+
     While the instance requires a verified email address, an account without one (administrators
     excepted) gets 403 `email_unverified` from the sync and library endpoints.
 
@@ -31,6 +37,8 @@ tags:
   - name: devices
   - name: sync
   - name: web
+  - name: passkeys
+  - name: e2ee
   - name: library
   - name: social
   - name: reviews
@@ -53,6 +61,21 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Instance' }
+
+  /.well-known/assetlinks.json:
+    get:
+      tags: [instance]
+      operationId: getAssetLinks
+      security: []
+      summary: Digital Asset Links for native Android passkeys.
+      description: Only routed while `SHINSOU_ANDROID_APP_FINGERPRINTS` is set; 404 otherwise.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { type: array, items: { type: object, additionalProperties: true } }
+        '404': { $ref: '#/components/responses/Error' }
 
   /healthz:
     get:
@@ -86,6 +109,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Session' }
+        '400': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
@@ -113,6 +137,8 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Session' }
+        '400': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '429': { $ref: '#/components/responses/Error' }
@@ -124,7 +150,40 @@ paths:
       security: []
       description: |
         Rotates the refresh token. Reusing an already rotated token revokes the whole device
-        session and answers 401 `refresh_token_reused`.
+        session and answers 401 `refresh_token_reused`, with one exception, the idempotent retry
+        (docs/spec/passkey.md section 16): when the answer was lost, the client presents the same
+        token again with the same `installationSecret`. If the token was rotated at most
+        `refreshGraceSeconds` ago (`SHINSOU_REFRESH_GRACE`, default 60 s; counted from the rotation and not bounded by the old token's own expiry), the refresh token it issued has
+        not been used yet, and the request proves the installation (the secret's hash equals the one the
+        device is bound to), the answer is **the same new refresh token** as before plus a newly signed
+        access token, as many times as asked, and nothing is revoked. Once the new token has been used,
+        presenting the old one again is reuse and revokes the device (so an attacker and the client that
+        hold the same token get the same child, and whoever presents the old token after the child was
+        used is found out). The child token itself keeps its own grace: presenting it again within
+        `refreshGraceSeconds` of its own rotation returns the same grandchild, it is not reuse. With
+        `SHINSOU_REFRESH_GRACE=0` there is no idempotent retry at all (`refreshGraceSeconds` is 0), but the
+        late-repeat rule below still applies. Without a
+        matching secret (absent, wrong, or a device with no stored hash) there is no grace: reuse. The
+        secret is optional in the request; a malformed one (not 43 base64url characters, or not a
+        string) is 422 `validation_failed`, `null` is the same as absent. The refresh token family
+        remembers the channel that issued it (`native` or `web`; rows from before the column count as
+        `native`); this endpoint serves only native families and answers 401 `unauthorized` (nothing
+        revoked) for a browser's token, on the first rotation and on every grace retry.
+
+        **Refresh attempt id** (docs/spec/passkey.md section 16, round 18). The body may carry
+        `refreshAttemptId`, one random id per logical refresh attempt (per parent token), reused by every
+        repeat of that attempt. The first rotation of a token stores the id's SHA-256 with the old token
+        (kept as long as the old token's row: it is deleted by the cleanup job after the token's `expires_at`,
+        not when the grace ends or the sealed child copy is cleared; and it is recorded only when that first
+        rotation also proved the installation secret, for a device that has one). When the old token comes back
+        and the idempotent grace does not apply (past the grace, or the child was already used), the same
+        id (and, for a device bound to an installation secret, the matching secret) marks it as a late
+        repeat of the same attempt: nothing is revoked and nothing is issued, 401 `refresh_retry_expired`.
+        A missing or different id stays reuse (401 `refresh_token_reused`, device revoked), so a thief who
+        rotated first is still found out. A revoked device answers 401 `unauthorized` before any of this is
+        looked at. Old clients that send no id behave exactly as before. In order: (1) within the grace and
+        the child unused, and bound: the same child; (2) matching id and bound: 401 `refresh_retry_expired`;
+        (3) anything else: reuse.
       requestBody:
         required: true
         content:
@@ -134,6 +193,14 @@ paths:
               required: [refreshToken]
               properties:
                 refreshToken: { type: string }
+                installationSecret:
+                  type: [string, 'null']
+                  pattern: '^[A-Za-z0-9_-]{43}$'
+                  description: "The app's installation secret; binds the retry grace to this installation. Absent or null means no grace for this request."
+                refreshAttemptId:
+                  type: [string, 'null']
+                  pattern: '^[A-Za-z0-9_-]{22,64}$'
+                  description: "One id per logical refresh attempt (at least 128 random bits, base64url), the same on every repeat of it. Absent or null: no late-repeat protection. Malformed: 422 `validation_failed`."
       responses:
         '200':
           description: New token pair.
@@ -141,6 +208,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Tokens' }
         '401': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
         '429': { $ref: '#/components/responses/Error' }
 
   /api/v1/auth/logout:
@@ -168,21 +236,46 @@ paths:
     post:
       tags: [auth]
       operationId: changePassword
-      description: Changes the password and signs out every other device.
+      description: Same as `PUT`; kept for older clients.
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              required: [currentPassword, newPassword]
-              properties:
-                currentPassword: { type: string }
-                newPassword: { type: string, minLength: 8, maxLength: 256 }
+            schema: { $ref: '#/components/schemas/ChangePasswordRequest' }
       responses:
         '204': { description: Changed. }
         '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
+    put:
+      tags: [auth]
+      operationId: setPassword
+      description: |
+        Changes the password and signs out every other device. An account that has a password sends
+        `currentPassword`. A passkey-only account (no password) sets its first one instead of
+        presenting a current password, after a recent reauth (403 `reauth_required` otherwise).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChangePasswordRequest' }
+      responses:
+        '204': { description: Changed or set. }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [passkeys]
+      operationId: removePassword
+      description: |
+        Makes the account passkey-only. Needs a recent reauth, at least one passkey (409
+        `last_login_method`), and `passwordless` enabled (403 `feature_disabled`). 409 `conflict`
+        when the account has no password. Writes the audit entry `password.remove` and mails the owner.
+      responses:
+        '204': { description: Password removed. }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
 
   /api/v1/devices:
     get:
@@ -230,9 +323,13 @@ paths:
     delete:
       tags: [devices]
       operationId: signOutDevice
+      description: |
+        The caller's session is checked again under the account lock. 409 `conflict` when the target
+        device signed in again after the request started (its new sign-in is left alone).
       responses:
         '204': { description: The device is signed out. }
         '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
 
   /api/v1/sync/push:
     post:
@@ -244,6 +341,16 @@ paths:
         does not fail the batch. Resending the same `batchId` within 24 hours returns the stored
         response without merging again.
 
+        A record object that repeats a member (the record, `work`, `deleted`, or a member name of
+        `fields` or `clocks`; names are compared as Go's `encoding/json` does, so `key` and `Key` are one
+        member), has a field value whose number cannot be stored, or has a wrong type is answered
+        `rejected:invalid_record` for that record alone; the request is not a 400. Repeated members
+        inside a field *value* keep the usual rule (the last one wins). The same holds for the records
+        of `stageE2eeTransitionRecords`. `results` has one entry per record in the order of the request
+        (a refused record keeps its place), and a refused result echoes the record's `kind` and `key`
+        (best effort: empty when they could not be read). A clock that is not a string (`null` included)
+        is `rejected:invalid_clock`.
+
         Work descriptors in `works` are validated first and fail the whole request: 422
         `invalid_work_key` or `work_hash_mismatch`. A record keyed by a work hash needs its work
         in `works` or already on the server, else it is rejected with `rejected:unknown_work`.
@@ -251,8 +358,40 @@ paths:
         rejects the record with `rejected:invalid_key` when it differs.
 
         `since` is the client's pull cursor. A non-zero `since` below the account's tombstone
-        floor answers 410 `resync_required` and nothing is merged. `since: 0` is always accepted.
-        Pushes are limited per account (429 `rate_limited`).
+        floor answers 410 `resync_required` and nothing is merged. `since: 0` is always accepted. On a 410, check the body first: `lastResetEpoch` above the epoch the client last synced means a reset happened, then `epoch` against the client's own, and only when neither holds pull from 0 and reconcile (the same order as `syncChanges`; docs/spec/e2ee.md section 10.5).
+        Pushes are limited per account (429 `rate_limited`). The session is checked again inside the push transaction, under the user row lock (401 if it ended while the push waited).
+
+        End-to-end encryption (docs/spec/e2ee.md section 9): send `Shinsou-E2EE: 1`. An encrypted
+        account without the header gets 409 `e2ee_client_required`; an unencrypted account on an
+        instance with policy `required` gets 409 `e2ee_setup_required` on push and on pull alike (the
+        plaintext snapshot of its migration is read through `getE2eeTransitionSource`). On an encrypted account
+        every field value must be a field envelope of the current epoch (`rejected:e2ee_plaintext`,
+        `rejected:e2ee_epoch`). A blinded account must use blinded keys and must not send
+        `works`, `work` or `unitRemoteId` (`rejected:e2ee_key`; a non-empty top-level `works`
+        answers 422 `e2ee_key`); the server skips `unknown_work` and the `unit` key check for it.
+        The 410 body carries the account's current `epoch`. Order of the checks: client header and
+        policy, `Shinsou-E2EE-Epoch`, replay of an already merged batch (the stored response), 410.
+        **`Shinsou-E2EE-Epoch` is required on a push into an account whose `epoch` is above 0** (one
+        that was ever switched or reset): without it the push answers 409 `e2ee_state_mismatch`
+        (the body carries `encryption` and `epoch`) and nothing is merged, so an old client cannot
+        write its old-epoch content into the new state. An account at epoch 0 has never been
+        switched and the header stays optional there.
+        The `fields` of a record are limited to 16 KiB encoded, or 128 KiB for an account with
+        `encryption != none` (envelopes are larger; derivation in docs/spec/e2ee.md section 4.2); the 64 field limit does not count the reserved `ident` field of a blinded record. A live blinded record without `ident` after the merge is `rejected:e2ee_key`. With `Shinsou-E2EE-Epoch` the state is checked before the body is read;
+        a record over the limit is `rejected:invalid_record`. Sizes are those of the stored (jsonb) form: a number literal with an exponent counts as the digits PostgreSQL prints for it (`1e300` is 301 characters), and every number (also an integer or decimal without an exponent: 401 digits is refused) is measured as PostgreSQL prints it and must stay within 400 characters, with an exponent of at most 1000 in absolute value (zero included), else `rejected:invalid_record`; equivalent spellings (`1.0e1`, `10`, duplicate member names, whitespace) are encoded and sized the same, and what is stored is that canonical value.
+      parameters:
+        - { name: Shinsou-E2EE, in: header, schema: { type: string, enum: ['1'] } }
+        - name: Shinsou-E2EE-Epoch
+          in: header
+          description: |
+            State precondition `<mode>:<epoch>` (`none:0`, `e2ee:3`, `e2ee_blinded:4`), optional on pull
+            and on a push into an epoch 0 account, required on a push into any other (see `syncPush`): the
+            encryption mode and sync epoch the client believes the account is in. A different current
+            state answers 409 `e2ee_state_mismatch` (the body carries `encryption` and `epoch`) and
+            nothing is written; a malformed value is 400 `bad_request`. Checked after
+            `e2ee_client_required` / `e2ee_setup_required` and before 410; on push it is compared under
+            the user row lock, in the writing transaction, so it serialises with a transition.
+          schema: { type: string, pattern: '^(none|e2ee|e2ee_blinded):[0-9]{1,9}$' }
       requestBody:
         required: true
         content:
@@ -266,6 +405,7 @@ paths:
               schema: { $ref: '#/components/schemas/PushResponse' }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
         '410': { $ref: '#/components/responses/Error' }
         '413': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
@@ -276,11 +416,58 @@ paths:
       tags: [sync]
       operationId: syncChanges
       description: |
-        Full record states with `seq > since`, ascending. Pages hold at most 500 records;
-        `nextSince` is the seq of the last record returned (or `since` when there are none).
-        A non-zero `since` below the tombstone floor answers 410; `since=0` always works and is
-        how a client recovers from 410.
+        Full record states with `seq > since`, ascending, at most `limit` (500) per page. There are two
+        kinds of pull (docs/spec/sync-semantics.md sections 7 and 8).
+
+        **Incremental** (`since > 0`, no `pull`): `nextSince` is the seq of the last record (or `since`
+        when there are none). `since` below the tombstone floor answers 410 `resync_required` with
+        `reason: floor`.
+
+        **Full pull** (how a client learns that a record is gone: absent means deleted) is a snapshot
+        followed by a catch-up. The first page is `since=0` (never with `pull`; that is 400
+        `pull_cursor_invalid`); the server reads `startSeq`, the account's `sync_seq`, in the page's
+        snapshot. Snapshot pages hold only records with `seq <= startSeq` and are not checked against
+        the floor. A page with `hasMore: true` carries `pullCursor`; the next page is
+        `since=<nextSince>&pull=<pullCursor>`, and every page returns a fresh cursor. The cursor is
+        opaque and bound to the user, the device, the session, the epoch, `lastResetEpoch`, `startSeq`,
+        the `since` of the next page and the time the pull started. It idles out after 1 hour and
+        lives at most 24 hours in all. The last page (`hasMore: false`) carries no cursor but
+        `pullCheckpoint = startSeq`, and its `nextSince` is also `startSeq`. The client then pulls
+        ordinary increments from `since=pullCheckpoint` until `hasMore` is false (the catch-up, which
+        obeys the floor rule) and only then treats what it did not see as deleted. The instance
+        refuses to start with `SHINSOU_TOMBSTONE_RETENTION` under 48 hours, which is what guarantees
+        that the cleanup cannot undo a snapshot while it runs (the snapshot phase is time-bounded: 24
+        hours at most). The guarantee does not cover a delayed catch-up: if it starts so late that a
+        tombstone newer than the snapshot has been cleaned, it may answer 410 `floor`, and the client
+        pulls again from `since=0`. An empty account (`startSeq` 0) completes on the first page:
+        `pullCheckpoint` and `nextSince` are 0 and there is no cursor; there is nothing to catch up from.
+        The `pull` parameter, when present in any form (empty, repeated, undecodable, or with `since=0`),
+        must be exactly one valid cursor, else 400 `pull_cursor_invalid` at its place in the check order.
+
+        **Check order** (after authentication and `limit`): 409 `e2ee_client_required` /
+        `e2ee_setup_required`, 409 `e2ee_state_mismatch`; then, with a cursor: 400
+        `pull_cursor_invalid` (malformed, bad signature, another user, device or session, `since` not
+        the cursor's next, or `pull` with `since=0`), 410 `epoch_changed` (epoch or `lastResetEpoch`
+        differ), 410 `pull_expired`; without one, `since < floor` is 410 `floor`. Every 410 carries
+        `epoch`, `lastResetEpoch` and `reason` (diagnostic: clients treat all 410s alike).
+
+        The `Shinsou-E2EE: 1` and `Shinsou-E2EE-Epoch` rules of `syncPush` apply. An unencrypted
+        account on an instance whose policy is `required` (waiting for its setup) gets 409
+        `e2ee_setup_required` here as it does on push; the plaintext snapshot it migrates is read
+        through `getE2eeTransitionSource`. The response carries `seq`, the account's `sync_seq` in the
+        same snapshot (informational).
       parameters:
+        - { name: Shinsou-E2EE, in: header, schema: { type: string, enum: ['1'] } }
+        - name: Shinsou-E2EE-Epoch
+          in: header
+          description: |
+            Optional state precondition `<mode>:<epoch>` (`none:0`, `e2ee:3`, `e2ee_blinded:4`): the
+            encryption mode and sync epoch the client believes the account is in. A different current
+            state answers 409 `e2ee_state_mismatch` (the body carries `encryption` and `epoch`) and
+            nothing is written; a malformed value is 400 `bad_request`. Checked after
+            `e2ee_client_required` / `e2ee_setup_required` and before 410; on push it is compared under
+            the user row lock, in the writing transaction, so it serialises with a transition.
+          schema: { type: string, pattern: '^(none|e2ee|e2ee_blinded):[0-9]{1,9}$' }
         - name: since
           in: query
           required: true
@@ -289,6 +476,10 @@ paths:
         - name: limit
           in: query
           schema: { type: integer, minimum: 1, maximum: 500, default: 500 }
+        - name: pull
+          in: query
+          description: The `pullCursor` of the previous snapshot page of this full pull; `since` must be that page's `nextSince`. Not allowed with `since=0`. Present but empty, given twice, or not decodable is 400 `pull_cursor_invalid`, like any other cursor that is not valid.
+          schema: { type: string, maxLength: 512 }
       responses:
         '200':
           description: Records with seq > since, ascending.
@@ -297,8 +488,16 @@ paths:
               schema: { $ref: '#/components/schemas/ChangesResponse' }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
         '410':
-          description: since is older than the tombstone floor; pull again from 0.
+          description: |
+            `reason` is `floor` (since is older than the tombstone floor), `pull_expired` (the full-pull
+            cursor idled out or passed its 24 hours) or `epoch_changed` (the account's epoch or
+            `lastResetEpoch` is not the cursor's). Do not pull from 0 straight away: check the body as
+            docs/spec/e2ee.md section 10.5 says (`lastResetEpoch` above the epoch the client last synced
+            means a reset happened; an `epoch` different from the client's means a switch), re-read
+            `GET /me/e2ee`, and only when neither holds pull from 0 and reconcile. A request with an
+            old state first gets the applicable 409, not 410.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -309,11 +508,14 @@ paths:
       operationId: syncStream
       description: |
         WebSocket upgrade, or `text/event-stream` when the client sends
-        `Accept: text/event-stream`. The server only sends `{"seq": <latest>}` messages; clients
+        `Accept: text/event-stream`. The server sends `{"seq": <latest>}` messages (and the events below); clients
         pull /sync/changes when the value is greater than their cursor. Browsers that cannot set
         headers pass the access token as the `Sec-WebSocket-Protocol` value `bearer.<token>`;
         the server echoes that value as the chosen subprotocol. The server sends the current
         `{"seq": N}` right after connecting, then again whenever a push changes the account.
+        Besides `{"seq": N}` the server sends events as complete JSON objects:
+        `{"event":"e2ee_handoff"}` when a new device asks for the account key, and
+        `{"event":"e2ee_transition","epoch":N,"reset":false}` after a mode change (`"reset":true` after a reset). Unknown events are ignored.
         The connection ends when the device is signed out. Access tokens are checked once when
         the stream opens.
       responses:
@@ -324,6 +526,461 @@ paths:
             text/event-stream:
               schema: { type: string }
         '401': { $ref: '#/components/responses/Error' }
+
+  /api/v1/me/e2ee:
+    get:
+      tags: [e2ee]
+      operationId: getE2ee
+      description: |
+        The account's encryption state, its keyring, the instance policy and the account's
+        in-progress transition, if any (docs/spec/e2ee.md section 10.1). The `ETag` is the keyring
+        version; it is absent while the account has no keyring.
+      responses:
+        '200':
+          description: OK
+          headers:
+            ETag: { schema: { type: string }, description: 'The keyring version in quotes, e.g. "3".' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/E2eeState' }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /api/v1/me/e2ee/keyring:
+    put:
+      tags: [e2ee]
+      operationId: putE2eeKeyring
+      description: |
+        Replaces the whole keyring. `If-Match` must carry the current `keyringVersion` in quotes
+        (428 `precondition_required` without it, 412 `keyring_conflict` on a mismatch; the 412
+        body carries the current `keyringVersion`). The server checks only the structure of
+        docs/spec/e2ee.md section 5.3 (422 `invalid_keyring`); `prf` wraps must name a prf-capable
+        passkey of the account. Removing or changing an existing wrap, or changing `check`, needs
+        a recent reauth (403 `reauth_required`); adding a wrap does not.
+      parameters:
+        - { name: If-Match, in: header, required: true, schema: { type: string }, description: 'e.g. "3"' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Keyring' }
+      responses:
+        '200':
+          description: Stored.
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [keyringVersion]
+                properties:
+                  keyringVersion: { type: integer }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '412': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '428': { $ref: '#/components/responses/Error' }
+
+  /api/v1/me/e2ee/transitions:
+    post:
+      tags: [e2ee]
+      operationId: startE2eeTransition
+      description: |
+        Starts a staged transition (docs/spec/e2ee.md section 10.3): switches the account between
+        `none`, `e2ee` and `e2ee_blinded`, or rotates the key (same mode, next epoch). The old data
+        stays untouched and the other devices keep syncing at the old epoch until `commitE2eeTransition`.
+        The client generates `id` and must store it (and the new account key) before sending, so a
+        lost response can be resolved with `getE2eeTransition`. Needs a recent reauth, except for a
+        repeat of the same request (same device, `to`, `fromEpoch` and keyring, compared by a fingerprint stored at the first start, so it still matches after a passkey delete removed a wrap from the draft), which answers `200` with the existing transition whatever its
+        state. The id is scoped to the account. At most one `staging` transition per account.
+        Checked in this order: same-id repeat (200, or 409 `transition_id_conflict` when the
+        content differs), 403 `reauth_required`, 422 `validation_failed`, 403 `e2ee_policy`, then
+        under the user lock 409 `epoch_conflict` (body carries `epoch`), 409 `e2ee_not_enabled`
+        (`none` to `none`), 409 `transition_in_progress` (body carries `transition`), 422
+        `invalid_keyring`. Emits `{"event":"e2ee_transition_pending"}` on the account's streams.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/E2eeTransitionStart' }
+      responses:
+        '200':
+          description: A repeat of an earlier start; the transition as it is now.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/E2eeTransition' }
+        '201':
+          description: Started.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/E2eeTransition' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /api/v1/me/e2ee/transitions/{transitionId}:
+    parameters:
+      - { name: transitionId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      tags: [e2ee]
+      operationId: getE2eeTransition
+      description: |
+        The transition object. Any device of the account may ask; another account's id and an
+        unknown or deleted one (closed transitions are kept 30 days) are 404. A `staging`
+        transition past its expiry is reported as `expired`. When the answer is 404 the client
+        decides from `GET /me/e2ee` (docs/spec/e2ee.md section 10.3.8).
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/E2eeTransition' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [e2ee]
+      operationId: abortE2eeTransition
+      description: |
+        Aborts a `staging` transition and deletes its staged data. Any device of the account may
+        do it, without a recent reauth, so a stuck transition can be cleared from another device;
+        no data is lost. Already `aborted` or `expired`: 204 (idempotent). Already `committed`:
+        409 `transition_closed` with `state`. Emits `{"event":"e2ee_transition_closed"}`.
+      responses:
+        '204': { description: Aborted. }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /api/v1/me/e2ee/transitions/{transitionId}/source:
+    parameters:
+      - { name: transitionId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      tags: [e2ee]
+      operationId: getE2eeTransitionSource
+      description: |
+        The account's current records (old epoch, tombstones included, the format of `syncChanges`)
+        with `seq > after`, ascending, for the client to convert. Only the device that started the
+        transition may read it (anyone else: 404). A non-`staging` or expired transition is 409
+        `transition_closed` with `state`. With `pending=true` (default) only the records that have
+        no staged record, or whose staged record was made from an older `seq`, are returned. The
+        `sync/*` headers, policy and 410 checks do not apply (a setup-required account reads its
+        plaintext snapshot here). Shares the push rate limit.
+      parameters:
+        - { name: after, in: query, schema: { type: integer, format: int64, minimum: 0, default: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 500 }, description: 'Larger values are capped at 500.' }
+        - { name: pending, in: query, schema: { type: boolean, default: true } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/E2eeTransitionSource' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /api/v1/me/e2ee/transitions/{transitionId}/records:
+    parameters:
+      - { name: transitionId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [e2ee]
+      operationId: stageE2eeTransitionRecords
+      description: |
+        Uploads staged records: each one is the complete state of a source record in the new epoch
+        (or an explicit omission). Idempotent: staging the same source again overwrites. At most
+        500 records and 500 works, body at most 4 MiB (413 `payload_too_large`). Only the starting
+        device may upload (404 otherwise); 409 `transition_closed` (with `state`) when the
+        transition is not `staging` or has expired; 409 `epoch_conflict` when the account is no
+        longer at the transition's `from` state; 413 `staging_quota` (body carries `stagedBytes` and
+        `maxStagedBytes`) when the staging area would exceed `SHINSOU_E2EE_STAGING_MAX_BYTES`
+        (nothing of the request is stored; staged work descriptors count toward the bytes, and at most 100000 may be staged); 422 `e2ee_key` when a transition to a blinded account
+        carries non-empty `works`. Everything else is reported per record (see the `result` values). Sizes and the staging quota use the stored (jsonb) size: a number literal with an exponent counts as the digits PostgreSQL prints for it, and one expanding past 400 characters is `rejected:invalid_record`.
+        Each record is checked in the order of docs/spec/e2ee.md section 10.3.5; the stored record of
+        a rejected source is left as it was. Any success moves the transition's expiry out to 24
+        hours from now (never beyond 72 hours from the start). The session is checked again under a row lock on the caller's device (401 if it ended while the request waited); the user row is not locked. Shares the push rate limit.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/E2eeStageRequest' }
+      responses:
+        '200':
+          description: One result per record, in request order.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/E2eeStageResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /api/v1/me/e2ee/transitions/{transitionId}/commit:
+    parameters:
+      - { name: transitionId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [e2ee]
+      operationId: commitE2eeTransition
+      description: |
+        Commits in one transaction, under the user row lock (serialised with push): checks every
+        source record has a staged record made from its current `seq`, then replaces the account's
+        records (keeping tombstones, `updated_at` and the relative order; `seq` is renumbered
+        from the old `sync_seq` + 1), sets `sync_epoch = fromEpoch + 1` and the mode, stores or
+        deletes the keyring, deletes push batches and hand-off requests (and disclosures unless
+        the target is blinded), and sets `sync_floor_seq` so no other device keeps syncing the old data: a request that carries the old
+        state first gets the applicable 409 (`e2ee_state_mismatch`), one whose state matches but whose cursor is
+        too old gets 410 `resync_required`. No recent reauth. Only the starting device may commit (404 otherwise). The instance policy is read from the database under a lock shared with `PATCH /admin/settings`, so a policy change either lands before the commit looks or waits for it.
+        A repeat on a committed transition returns the saved result (before any other check).
+        Order of checks: 422 `validation_failed`, 409 `transition_closed`, 409 `epoch_conflict`,
+        403 `e2ee_policy`, 409 `transition_incomplete` (`missing`, `stale`, `seq`, up to 100
+        `sample`s), 409 `omitted_mismatch` (carries the actual `omitted` and `omittedFields`), 422
+        `invalid_keyring`. On any failure nothing changes. Emits `{"seq":n}` and
+        `{"event":"e2ee_transition","epoch":n,"reset":false}`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [omitted, omittedFields]
+              properties:
+                omitted: { type: integer, minimum: 0, description: The number of omitted records the user confirmed. }
+                omittedFields: { type: integer, minimum: 0, description: The number of omitted fields the user confirmed. }
+      responses:
+        '200':
+          description: Committed.
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/E2eeResult' }
+              example: { encryption: e2ee_blinded, epoch: 4, keyringVersion: 7, seq: 1325, lastResetEpoch: 0 }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /api/v1/me/e2ee/reset:
+    post:
+      tags: [e2ee]
+      operationId: e2eeReset
+      description: |
+        For an account that lost all its keys: discards the synced data and the keyring without
+        staging (there is no key to stage with), also deletes every transition of the account
+        (their clients then get 404), and does not check the `required` policy. On a `required`
+        instance the account then waits for a new setup: push and pull answer 409
+        `e2ee_setup_required`; it starts from an empty source with `startE2eeTransition`. Needs a
+        recent reauth, except for a repeat (see below).
+
+        `fromEpoch` (required) is the epoch the client believes the account is at. Any other current
+        epoch is 409 `epoch_conflict` (the body carries `epoch`) and nothing is deleted. Because of
+        that a repeat is safe after a lost response: while the account still sits exactly at the epoch
+        that reset produced (`epoch == fromEpoch + 1 == lastResetEpoch`, mode `none`) the repeat is
+        answered 200 with the same result (no reauth needed, nothing deleted); once anything moved the
+        epoch (another device's setup, a transition, another reset) the repeat is 409 and the new
+        data is never touched. The reset stores its new epoch as `lastResetEpoch` (reported by
+        `getE2ee`, the commit and reset results, and the 410 body), and its stream event carries
+        `"reset":true`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm, fromEpoch]
+              properties:
+                confirm: { type: string, enum: [DELETE-SYNC-DATA] }
+                fromEpoch: { type: integer, minimum: 0 }
+      responses:
+        '200':
+          description: Done.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/E2eeResult' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /api/v1/me/e2ee/handoffs:
+    post:
+      tags: [e2ee]
+      operationId: createE2eeHandoff
+      description: |
+        A new device asks an old one for the account key. Valid 10 minutes; at most 3 open
+        requests per account (409 `handoff_limit`). The server also pushes `{"event":"e2ee_handoff"}`
+        on the account's streams. 409 `e2ee_not_enabled` for an unencrypted account.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [publicKey]
+              properties:
+                publicKey: { type: string, description: 'base64url of the 32 byte X25519 public key, no padding.' }
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/E2eeHandoffCreated' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+    get:
+      tags: [e2ee]
+      operationId: listE2eeHandoffs
+      description: |
+        Open requests that no old device has answered yet: those another device of the account
+        created (the creating device does not see its own request).
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [handoffs]
+                properties:
+                  handoffs:
+                    type: array
+                    items: { $ref: '#/components/schemas/E2eeHandoff' }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /api/v1/me/e2ee/handoffs/{handoffId}:
+    parameters:
+      - { name: handoffId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      tags: [e2ee]
+      operationId: pollE2eeHandoff
+      description: |
+        The new device polls. Only the device that created the request can take it: `delivered`
+        carries `sealed` once and the server deletes the request at that moment. An unknown id, one
+        of another account or of another device of the same account, and an expired one are all
+        reported as `expired` (and nothing is deleted).
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, enum: [pending, delivered, expired] }
+                  sealed: { type: string }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /api/v1/me/e2ee/handoffs/{handoffId}/deliver:
+    parameters:
+      - { name: handoffId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [e2ee]
+      operationId: deliverE2eeHandoff
+      description: |
+        Another device of the account stores the sealed key (49 to 1024 bytes). Works once (409
+        `handoff_delivered`); the device that created the request cannot answer it (404).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sealed]
+              properties:
+                sealed: { type: string, description: base64url without padding. }
+      responses:
+        '204': { description: Stored. }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /api/v1/works/disclose:
+    post:
+      tags: [e2ee]
+      operationId: discloseWork
+      description: |
+        A blinded account tells the server it holds a work, which is what allows sharing and
+        reviewing it. Stores the descriptor in `works` and a disclosure. 409 `e2ee_not_blinded`
+        for other accounts, 403 `e2ee_social_disabled` while the instance policy `social` is
+        `disabled`. Rate limited like the other social writes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [work]
+              properties:
+                work: { $ref: '#/components/schemas/WorkDescriptor' }
+      responses:
+        '200':
+          description: Disclosed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hash]
+                properties:
+                  hash: { type: string }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /api/v1/me/disclosures:
+    get:
+      tags: [e2ee]
+      operationId: listDisclosures
+      description: The works the caller disclosed. 409 `e2ee_not_blinded` for other accounts.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [disclosures]
+                properties:
+                  disclosures:
+                    type: array
+                    items: { $ref: '#/components/schemas/Disclosure' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /api/v1/me/disclosures/{hash}:
+    parameters:
+      - { $ref: '#/components/parameters/WorkHash' }
+    delete:
+      tags: [e2ee]
+      operationId: revokeDisclosure
+      description: |
+        Withdraws a disclosure (also while the policy `social` is `disabled`). Reviews already
+        written stay but can no longer be edited, and the work cannot be shared again.
+      responses:
+        '204': { description: Withdrawn. }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
 
   /api/v1/auth/email/verify:
     post:
@@ -488,11 +1145,17 @@ paths:
       security: []
       description: |
         Registration for the web front end. Same rules as `/auth/register`; the device is created
-        with platform `web`. The refresh token is not in the body: it is set as the HttpOnly
-        cookie `shinsou_refresh` (SameSite=Lax, Path=/api/v1/web), together with the readable
-        cookie `shinsou_csrf` (Path=/). The HttpOnly cookie `shinsou_device` (Path=/api/v1/web,
-        kept past sign-out) identifies the browser: signing in again from it reuses its device
-        instead of adding one, and ends the session the browser held before.
+        with platform `web`. No refresh token is issued: a server-side web session is created and
+        its opaque token is set as the cookie `__Host-shinsou_session` (HttpOnly, Secure,
+        SameSite=Strict, Path=/; `shinsou_session` without Secure, Path=/api/v1/web when the server
+        has no TLS), together with the readable `__Host-shinsou_csrf` (or `shinsou_csrf`). The
+        cookie value never changes while the session lives (idle limit `SHINSOU_WEB_SESSION_IDLE`,
+        default 7 days; absolute limit `SHINSOU_WEB_SESSION_MAX`, default 30 days). Cookies of the
+        old design (`shinsou_refresh`) are cleared. The HttpOnly cookie `shinsou_device`
+        (Path=/api/v1/web, kept past sign-out) identifies the browser: signing in again from it
+        reuses its device instead of adding one, and ends the session the browser held before, in the same
+        transaction as the new one (when ending it fails, the sign-in does not happen). docs/spec/web.md
+        section 1.
       requestBody:
         required: true
         content:
@@ -535,10 +1198,14 @@ paths:
       operationId: webRefresh
       security: []
       description: |
-        Exchanges the `shinsou_refresh` cookie for a new access token and rotates both cookies.
-        Requires the header `X-CSRF-Token` with the value of the `shinsou_csrf` cookie, otherwise
-        403 `csrf_failed`. Requests must not run concurrently: a rotated cookie that is presented
-        again signs the browser out (`refresh_token_reused`).
+        Exchanges the web session cookie for a new access token. Nothing rotates and no cookie is
+        written: any tab may call it any number of times, also concurrently, and there is no reuse
+        detection. Requires the header `X-CSRF-Token` with the value of the csrf cookie, otherwise
+        403 `csrf_failed`. A missing, unknown or revoked session is 401 `unauthorized`; one past its
+        idle or absolute limit (or a request carrying only the legacy `shinsou_refresh` cookie) is
+        401 `session_expired`. A refresh never writes or clears the session or csrf cookies, whatever it answers (a slow answer that arrives after the browser signed in again must not wipe the new session); a client that is refused treats itself as signed out, and the next sign-in or a sign-out replaces or clears the cookies. (A request that carries only the old `shinsou_refresh` cookie clears that cookie.) Over TLS only the `__Host-` cookie is read. Refresh tokens are not
+        accepted here, and a web session token is not accepted by `/auth/refresh` (native only,
+        unchanged). docs/spec/web.md section 1.
       parameters:
         - $ref: '#/components/parameters/CsrfToken'
       responses:
@@ -556,13 +1223,505 @@ paths:
       operationId: webLogout
       security: []
       description: |
-        Signs the browser out and clears both cookies. Requires `X-CSRF-Token` when a
-        `shinsou_refresh` cookie is present. Always answers 204 once the CSRF check passes.
+        Signs the browser out (deletes its web session and revokes the device) and clears the session
+        and csrf cookies. Requires `X-CSRF-Token` when a web session cookie is present. Answers 204 once the CSRF check passes. An optional body
+        `{"sessionId"}` names the sign-in the tab remembers: when it is not the device's current session
+        (the browser signed in again meanwhile) nothing is done and the cookies are kept, still 204.
       parameters:
         - $ref: '#/components/parameters/CsrfToken'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                sessionId: { type: string, format: uuid }
       responses:
         '204': { description: Signed out. }
         '403': { $ref: '#/components/responses/Error' }
+
+  /api/v1/me/passkeys/register/options:
+    post:
+      tags: [passkeys]
+      operationId: passkeyRegisterOptions
+      summary: Start adding a passkey.
+      description: |
+        Needs a recent reauth (403 `reauth_required`). The options ask for the `prf` extension (support
+        detection only), a discoverable credential, user verification and no attestation.
+      responses:
+        '200':
+          description: Creation options.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasskeyOptions' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /api/v1/me/passkeys/register/verify:
+    post:
+      tags: [passkeys]
+      operationId: passkeyRegisterVerify
+      summary: Finish adding a passkey.
+      description: |
+        Needs a recent reauth. Records `prfCapable` from `clientExtensionResults.prf.enabled`. Writes the
+        audit entry `passkey.register` and mails the owner.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasskeyRegisterVerifyRequest' }
+      responses:
+        '201':
+          description: Registered.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Passkey' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /api/v1/me/passkeys:
+    get:
+      tags: [passkeys]
+      operationId: listPasskeys
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [passkeys]
+                properties:
+                  passkeys:
+                    type: array
+                    items: { $ref: '#/components/schemas/Passkey' }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /api/v1/me/passkeys/{passkeyId}:
+    parameters:
+      - name: passkeyId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    patch:
+      tags: [passkeys]
+      operationId: renamePasskey
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 64 }
+      responses:
+        '200':
+          description: Renamed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Passkey' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [passkeys]
+      operationId: deletePasskey
+      description: |
+        Needs a recent reauth. 409 `last_login_method` when the account has no password and this is
+        its last passkey. Writes the audit entry `passkey.remove` and mails the owner.
+      responses:
+        '204': { description: Deleted. }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /api/v1/auth/passkey/options:
+    post:
+      tags: [passkeys]
+      operationId: passkeyLoginOptions
+      security: []
+      summary: Start a passkey sign-in (app).
+      description: |
+        Discoverable credentials: no username. The ceremony is valid for 5 minutes and can be used once.
+      responses:
+        '200':
+          description: Request options.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasskeyOptions' }
+        '403': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /api/v1/auth/passkey/verify:
+    post:
+      tags: [passkeys]
+      operationId: passkeyLoginVerify
+      security: []
+      summary: Finish a passkey sign-in (app).
+      description: |
+        Refused: suspended account (403), a signature counter that did not advance unless both it and
+        the stored one are 0 (401 `passkey_invalid`), an unknown or expired ceremony (400).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasskeyLoginRequest' }
+      responses:
+        '200':
+          description: Signed in.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /api/v1/web/passkey/options:
+    post:
+      tags: [web]
+      operationId: webPasskeyLoginOptions
+      security: []
+      summary: Start a passkey sign-in (web).
+      description: |
+        Same as `/auth/passkey/options`; rejects a cross-site Origin (403 `csrf_failed`).
+      responses:
+        '200':
+          description: Request options.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasskeyOptions' }
+        '403': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /api/v1/web/passkey/verify:
+    post:
+      tags: [web]
+      operationId: webPasskeyLoginVerify
+      security: []
+      summary: Finish a passkey sign-in (web).
+      description: |
+        Sets the same cookies as `/web/login`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WebPasskeyLoginRequest' }
+      responses:
+        '200':
+          description: Signed in.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WebSession' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /api/v1/auth/register/passkey/options:
+    post:
+      tags: [passkeys]
+      operationId: passkeyRegisterAccountOptions
+      security: []
+      summary: Start creating an account with a passkey only (app).
+      description: |
+        Needs `passwordless` enabled. Applies the registration policy, invite or setup code, username
+        rules and the email policy like `/auth/register`, without consuming the codes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasskeySignupOptionsRequest' }
+      responses:
+        '200':
+          description: Creation options.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasskeyOptions' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /api/v1/auth/register/passkey/verify:
+    post:
+      tags: [passkeys]
+      operationId: passkeyRegisterAccountVerify
+      security: []
+      summary: Finish creating an account with a passkey only (app).
+      description: |
+        Resend `inviteCode` / `setupCode`; they are consumed here. The account has no password.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasskeySignupVerifyRequest' }
+      responses:
+        '201':
+          description: Account created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /api/v1/web/register/passkey/options:
+    post:
+      tags: [web]
+      operationId: webPasskeyRegisterAccountOptions
+      security: []
+      summary: Start creating an account with a passkey only (web).
+      description: |
+        Same as the app variant; rejects a cross-site Origin.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasskeySignupOptionsRequest' }
+      responses:
+        '200':
+          description: Creation options.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasskeyOptions' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /api/v1/web/register/passkey/verify:
+    post:
+      tags: [web]
+      operationId: webPasskeyRegisterAccountVerify
+      security: []
+      summary: Finish creating an account with a passkey only (web).
+      description: |
+        Sets the same cookies as `/web/register`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WebPasskeySignupVerifyRequest' }
+      responses:
+        '201':
+          description: Account created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WebSession' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /api/v1/auth/reauth/options:
+    post:
+      tags: [passkeys]
+      operationId: reauthOptions
+      summary: Start confirming the account with a passkey.
+      description: |
+        Allow list of the caller's passkeys. 409 `conflict` when it has none. The optional body
+        `{ "intent": "reauth" | "app_auth" }` (default `reauth`; 422 otherwise) names what the
+        assertion is for: the ceremony is bound to the calling session and that intent, so another
+        session of the account cannot finish it. `reauth` is finished at `reauth`, `app_auth` at
+        `/web/app-auth/complete`; any other session or intent gets 400 `bad_request` and does not
+        burn the ceremony.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                intent: { type: string, enum: [reauth, app_auth], default: reauth }
+      responses:
+        '200':
+          description: Request options.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasskeyOptions' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /api/v1/auth/reauth:
+    post:
+      tags: [passkeys]
+      operationId: reauth
+      summary: Confirm the account (recent reauth).
+      description: |
+        Body: `password` **or** `ceremonyId` + `credential`. Marks the calling device as confirmed for 5
+        minutes (`devices.reauth_at`). Required (403 `reauth_required` otherwise) for: adding or deleting a
+        passkey, removing the password, setting a password on a passkey-only account, and changing the
+        email or deleting the account of a passkey-only account. Signing in counts as a confirmation.
+        A passkey-only account has no password to give: 401 `invalid_credentials`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReauthRequest' }
+      responses:
+        '204': { description: Confirmed. }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /api/v1/web/reauth/options:
+    post:
+      tags: [web]
+      operationId: webReauthOptions
+      summary: Start confirming the account with a passkey.
+      description: |
+        Allow list of the caller's passkeys. 409 `conflict` when it has none. The optional body
+        `{ "intent": "reauth" | "app_auth" }` (default `reauth`; 422 otherwise) names what the
+        assertion is for: the ceremony is bound to the calling session and that intent, so another
+        session of the account cannot finish it. `reauth` is finished at `reauth`, `app_auth` at
+        `/web/app-auth/complete`; any other session or intent gets 400 `bad_request` and does not
+        burn the ceremony.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                intent: { type: string, enum: [reauth, app_auth], default: reauth }
+      responses:
+        '200':
+          description: Request options.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasskeyOptions' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /api/v1/web/reauth:
+    post:
+      tags: [web]
+      operationId: webReauth
+      summary: Confirm the account (recent reauth).
+      description: |
+        Body: `password` **or** `ceremonyId` + `credential`. Marks the calling device as confirmed for 5
+        minutes (`devices.reauth_at`). Required (403 `reauth_required` otherwise) for: adding or deleting a
+        passkey, removing the password, setting a password on a passkey-only account, and changing the
+        email or deleting the account of a passkey-only account. Signing in counts as a confirmation.
+        A passkey-only account has no password to give: 401 `invalid_credentials`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReauthRequest' }
+      responses:
+        '204': { description: Confirmed. }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /api/v1/web/app-auth/complete:
+    post:
+      tags: [web]
+      operationId: webAppAuthComplete
+      summary: Finish the browser hand-off for the app (called by the /app-auth page).
+      description: |
+        The page calls this with the web session after the user signed in, registered or confirmed in
+        that page. The session must have been confirmed within 5 minutes (403 `reauth_required`
+        otherwise; signing in or registering in the page counts). `intent` `enroll`, `prf` and `reauth`
+        need a passkey assertion made from `/web/reauth/options` with `intent: app_auth` (`ceremonyId` + `credential`) and `prf`
+        needs `sealedPrf`; `reauth` must not carry `sealedPrf` (422) and needs no `epk` (the assertion
+        is the confirmation); `login` and `register` may carry both (the PRF result for an encrypted account).
+        `sealedPrf` is K_prf sealed to the app's one-time key (`docs/spec/e2ee.md` section 7); the
+        page never sends the PRF output itself. Stores a one-time code (SHA-256 only, 60 seconds) and
+        answers the URL to send the browser to. `redirectUri` must be `shinsou://auth/callback` or
+        `http://127.0.0.1:<1024-65535>/callback`. Rejects a cross-site Origin (403 `csrf_failed`).
+        The code remembers the issuing browser session: it cannot be exchanged once that session is
+        signed out or revoked (the code is also deleted then). Known limitation: the browser page
+        removes the `device` parameter from its address before the router starts, so a reload of the
+        page loses the hand-off and the app has to open it again.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AppAuthCompleteRequest' }
+      responses:
+        '200':
+          description: The code was issued.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AppAuthCompleteResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /api/v1/auth/app/token:
+    post:
+      tags: [auth]
+      operationId: appAuthToken
+      security: [{}, { bearer: [] }]
+      summary: Exchange a browser hand-off code (PKCE S256).
+      description: |
+        The code works once and for 60 seconds; it is spent before anything else is checked, so a wrong
+        `code_verifier` or `redirect_uri` burns it. Every failure is 400 `invalid_grant`. For intent
+        `login` and `register` the answer is a full session (a new device from the hand-off's `device`)
+        plus `sealedPrf` and `credentialId` when the page produced them. For `enroll`, `prf` and `reauth` the
+        request must carry the bearer token of the same account (401 without it, the code stays
+        unused; another account: 400 `invalid_grant`) and the answer has only `intent`, `sealedPrf`
+        and `credentialId`; no session is created. For `reauth` the answer is `{ "intent": "reauth", "ok": true }`
+        (plus `credentialId`) and the device the bearer token belongs to gets `reauth_at` = now. Same IP rate limit as sign-in.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AppTokenRequest' }
+      responses:
+        '200':
+          description: Exchanged.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AppTokenResponse' }
+        '422': { $ref: '#/components/responses/Error' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /api/v1/auth/recovery/redeem:
+    post:
+      tags: [auth]
+      operationId: redeemRecovery
+      security: []
+      summary: Redeem an administrator's recovery link.
+      description: |
+        Sets the password, signs the account out on every device and uses the token up (400
+        `invalid_token` when unknown, expired or used). Passkeys are kept.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RecoveryRedeemRequest' }
+      responses:
+        '204': { description: Password set. }
+        '400': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
 
   /api/v1/library:
     get:
@@ -571,6 +1730,7 @@ paths:
       description: |
         Read-only view of the synced library for the web front end. 403 `email_unverified` while
         the server requires a verified email address and the account has none.
+        An end-to-end encrypted account answers 409 `e2ee_account` (checked in the same snapshot as the read, so a transition that commits in between cannot make it an empty page or a 404).
       parameters:
         - { name: q, in: query, schema: { type: string, maxLength: 200 }, description: Case-insensitive match on title and author. }
         - { name: category, in: query, schema: { type: string }, description: Category key; `default` selects entries without a category. }
@@ -586,11 +1746,14 @@ paths:
               schema: { $ref: '#/components/schemas/LibraryPage' }
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
 
   /api/v1/library/{key}:
     get:
       tags: [library]
       operationId: getLibraryEntry
+      description: |
+        An end-to-end encrypted account answers 409 `e2ee_account` (checked in the same snapshot as the read, so a transition that commits in between cannot make it an empty page or a 404).
       parameters:
         - { name: key, in: path, required: true, schema: { type: string }, description: Library record key (`<workHash>` or `local:<uuid>`). }
       responses:
@@ -601,12 +1764,15 @@ paths:
               schema: { $ref: '#/components/schemas/LibraryDetail' }
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
 
   /api/v1/categories:
     get:
       tags: [library]
       operationId: listCategories
+      description: |
+        Plaintext accounts only: an end-to-end encrypted account answers 409 `e2ee_account` (the mode check and the read are one snapshot, so a transition that commits in between cannot turn this into an empty page or a 404).
       responses:
         '200':
           description: OK
@@ -621,6 +1787,7 @@ paths:
                     items: { $ref: '#/components/schemas/Category' }
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
 
   /api/v1/admin/overview:
     get:
@@ -711,6 +1878,43 @@ paths:
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
 
+  /api/v1/admin/users/{userId}/recovery-link:
+    parameters:
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [admin]
+      operationId: adminRecoveryLink
+      summary: Issue a one-time recovery link (24 hours).
+      description: |
+        The token is shown once. A newer link replaces an unused older one. Writes `recovery.create`.
+        The same is available as `shinsou-server admin recovery-link <username>`.
+      responses:
+        '201':
+          description: Issued.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecoveryLink' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /api/v1/admin/passkeys/rp-id/accept:
+    post:
+      tags: [admin]
+      operationId: adminAcceptRpId
+      summary: Accept the changed passkey RP ID.
+      description: |
+        After `SHINSOU_PUBLIC_URL` moved to another host, existing passkeys stop working. This stores the
+        current RP ID as the expected one and clears `passkeys.rpIdChanged`. Writes `passkey.rp_id_accept`.
+      responses:
+        '204': { description: Accepted. }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
   /api/v1/admin/invites:
     get:
       tags: [admin]
@@ -787,7 +1991,11 @@ paths:
       description: |
         Overrides instance settings at runtime. Environment variables provide the defaults; a
         value stored here wins until it is reset by sending `null` for that key. Setting
-        `emailVerification` to `required` needs SMTP (`email_unavailable` otherwise).
+        `emailVerification` to `required` needs SMTP (`email_unavailable` otherwise). Switching
+        `e2ee` to `required` answers 409 `confirmation_required` (with `affectedUsers`) until the
+        request carries `confirm: true`, and writes the audit entry `settings.e2ee_required`.
+        Setting `passkeys` to `disabled` while accounts without a password exist answers 409
+        `passkey_only_users_exist` (with `count`) unless the request carries `force: true`.
       requestBody:
         required: true
         content:
@@ -1094,10 +2302,15 @@ paths:
       tags: [social]
       operationId: acceptShare
       description: |
-        Recipient only. Adds the work to the caller's library (a `library` record written by the
-        server, which reaches the caller's devices through the normal sync) and marks the share
-        accepted. Safe to repeat. 409 `quota_exceeded` when the library record does not fit the
-        account's quota.
+        Recipient only. For a plaintext account it adds the work to the caller's library (a
+        `library` record written by the server, which reaches the caller's devices through the
+        normal sync) and marks the share accepted (`addedToLibrary: true`). For an end-to-end
+        encrypted account, or when the instance policy `e2ee` is `required`, the server writes no
+        plaintext record, only marks the share accepted and answers `addedToLibrary: false`; the
+        app adds the work itself. The decision is made under the user row lock. `addedToLibrary` is
+        true only when this call wrote the record. Safe to repeat. 409 `quota_exceeded` when the library record does
+        not fit the account's quota. A blinded account gets 403 `e2ee_social_disabled` while the
+        policy `social` is `disabled`.
       parameters:
         - { $ref: '#/components/parameters/CsrfToken' }
       responses:
@@ -1105,7 +2318,7 @@ paths:
           description: OK
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Share' }
+              schema: { $ref: '#/components/schemas/AcceptedShare' }
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
@@ -1651,7 +2864,7 @@ components:
       in: header
       required: true
       schema: { type: string }
-      description: Value of the `shinsou_csrf` cookie.
+      description: Value of the `__Host-shinsou_csrf` cookie (`shinsou_csrf` on a server without TLS).
     WorkHash:
       name: hash
       in: path
@@ -1693,6 +2906,8 @@ components:
                 - unauthorized
                 - invalid_credentials
                 - refresh_token_reused
+                - refresh_retry_expired
+                - session_expired
                 - forbidden
                 - registration_closed
                 - invite_required
@@ -1702,6 +2917,9 @@ components:
                 - invalid_token
                 - csrf_failed
                 - last_admin
+                - last_login_method
+                - reauth_required
+                - passkey_invalid
                 - feature_disabled
                 - share_refused
                 - user_blocked
@@ -1718,10 +2936,321 @@ components:
                 - quota_exceeded
                 - rate_limited
                 - resync_required
+                - pull_cursor_invalid
                 - unsupported_api_version
+                - e2ee_client_required
+                - e2ee_setup_required
+                - e2ee_policy
+                - e2ee_not_enabled
+                - e2ee_not_blinded
+                - invalid_grant
+                - e2ee_social_disabled
+                - e2ee_account
+                - e2ee_key
+                - keyring_conflict
+                - invalid_keyring
+                - epoch_conflict
+                - e2ee_state_mismatch
+                - transition_in_progress
+                - transition_id_conflict
+                - transition_closed
+                - transition_incomplete
+                - omitted_mismatch
+                - staging_quota
+                - precondition_required
+                - handoff_limit
+                - handoff_delivered
+                - confirmation_required
+                - passkey_only_users_exist
                 - internal
             message: { type: string }
             retryAfterSeconds: { type: integer }
+            epoch: { type: integer, description: 'On 410 resync_required (changes and push), 409 epoch_conflict and 409 e2ee_state_mismatch: the current sync epoch of the account.' }
+            reason: { type: string, enum: [floor, pull_expired, epoch_changed], description: 'On 410 resync_required of GET /sync/changes: why (diagnostic; clients treat every 410 alike).' }
+            lastResetEpoch: { type: integer, description: 'On 410 resync_required: the epoch the account got from its latest reset (0: never reset). A device whose last synced epoch is below it knows a reset happened in between, however many epochs it skipped.' }
+            encryption: { type: string, enum: [none, e2ee, e2ee_blinded], description: 'On 409 e2ee_state_mismatch: the current encryption mode.' }
+            seq: { type: integer, format: int64, description: "On 409 transition_incomplete: the account's current sync_seq." }
+            state: { type: string, enum: [staging, committed, aborted, expired], description: 'On 409 transition_closed: the transition state (a staging transition past its expiry is expired).' }
+            missing: { type: integer, description: 'On 409 transition_incomplete: source records with no staged record.' }
+            stale: { type: integer, description: 'On 409 transition_incomplete: source records whose staged record was made from an older seq.' }
+            sample:
+              type: array
+              maxItems: 100
+              description: 'On 409 transition_incomplete: some of the missing or stale source records.'
+              items:
+                type: object
+                required: [kind, key, seq]
+                properties:
+                  kind: { $ref: '#/components/schemas/RecordKind' }
+                  key: { type: string }
+                  seq: { type: integer, format: int64 }
+            omitted: { type: integer, description: 'On 409 omitted_mismatch: the number of omitted records actually staged.' }
+            omittedFields: { type: integer, description: 'On 409 omitted_mismatch: the number of omitted fields actually staged.' }
+            stagedBytes: { type: integer, format: int64, description: 'On 413 staging_quota: the bytes staged so far.' }
+            maxStagedBytes: { type: integer, format: int64, description: 'On 413 staging_quota: the cap.' }
+            transition: { $ref: '#/components/schemas/E2eeTransitionSummary', description: 'On 409 transition_in_progress: the transition in the way.' }
+            keyringVersion: { type: integer, description: 'On 412 keyring_conflict: the current keyring version.' }
+            count: { type: integer, description: 'On 409 passkey_only_users_exist: how many accounts have no password.' }
+            affectedUsers: { type: integer, description: 'On 409 confirmation_required: how many accounts have not enabled encryption.' }
+
+    E2eePolicy:
+      type: object
+      required: [mode, blinding, social]
+      properties:
+        mode: { type: string, enum: [disabled, optional, required] }
+        blinding: { type: string, enum: [user, required, disabled] }
+        social: { type: string, enum: [disclose, disabled] }
+
+    Keyring:
+      type: object
+      description: The opaque keyring document of docs/spec/e2ee.md section 5. Unknown members are kept.
+      required: [v, epoch, mode, check, wraps]
+      properties:
+        v: { type: integer, enum: [1] }
+        epoch: { type: integer, minimum: 1 }
+        mode: { type: string, enum: [e2ee, e2ee_blinded] }
+        check: { type: string, description: 'base64url, 16 bytes.' }
+        wraps:
+          type: array
+          minItems: 1
+          maxItems: 32
+          description: At least one `recovery` wrap; `(type, id)` is unique.
+          items:
+            type: object
+            required: [type, id, nonce, ct, createdAt]
+            properties:
+              type: { type: string, enum: [recovery, passphrase, prf] }
+              id: { type: string }
+              nonce: { type: string }
+              ct: { type: string }
+              createdAt: { type: string, format: date-time }
+              label: { type: string, maxLength: 64 }
+              kdf:
+                type: object
+                properties:
+                  alg: { type: string, enum: [argon2id13] }
+                  t: { type: integer, minimum: 2, maximum: 10 }
+                  m: { type: integer, minimum: 65536, maximum: 1048576 }
+                  p: { type: integer, enum: [1] }
+                  salt: { type: string }
+
+    E2eeState:
+      type: object
+      required: [encryption, epoch, keyring, keyringVersion, lastResetEpoch, policy, transition]
+      properties:
+        encryption: { type: string, enum: [none, e2ee, e2ee_blinded] }
+        epoch: { type: integer, minimum: 0 }
+        keyring:
+          oneOf:
+            - $ref: '#/components/schemas/Keyring'
+            - type: 'null'
+        keyringVersion: { type: integer, minimum: 0, description: 0 without a keyring. }
+        lastResetEpoch: { type: integer, minimum: 0, description: 'The epoch the account got from its latest reset; 0 if it was never reset. A device whose last synced epoch is below it knows a reset happened in between.' }
+        policy: { $ref: '#/components/schemas/E2eePolicy' }
+        transition:
+          description: The account's `staging` transition, null when there is none.
+          oneOf:
+            - $ref: '#/components/schemas/E2eeTransitionSummary'
+            - type: 'null'
+
+    E2eeTransitionSummary:
+      type: object
+      description: The account's `staging` transition, as GET /me/e2ee reports it.
+      required: [id, to, epoch, deviceName, own, createdAt, expiresAt]
+      properties:
+        id: { type: string, format: uuid }
+        to: { type: string, enum: [none, e2ee, e2ee_blinded] }
+        epoch: { type: integer, description: The epoch the transition creates (`fromEpoch + 1`). }
+        deviceName: { type: string }
+        own: { type: boolean, description: Whether the calling device started it. }
+        createdAt: { type: integer, format: int64, description: Unix milliseconds. }
+        expiresAt: { type: integer, format: int64, description: Unix milliseconds. }
+
+    E2eeTransitionStart:
+      type: object
+      required: [id, to, fromEpoch]
+      properties:
+        id: { type: string, format: uuid, description: Generated by the client. }
+        to: { type: string, enum: [none, e2ee, e2ee_blinded] }
+        fromEpoch: { type: integer, minimum: 0 }
+        keyring:
+          description: Required unless `to` is `none` (then it must be null or absent). Its `epoch` is `fromEpoch + 1` and its `mode` is `to`. Stored as the validated structure re-serialised (duplicate or case-variant members are 422 `invalid_keyring`, unknown members are dropped).
+          oneOf:
+            - $ref: '#/components/schemas/Keyring'
+            - type: 'null'
+
+    E2eeTransitionProgress:
+      type: object
+      required: [sourceRecords, staged, omitted, omittedFields, pending, stagedBytes, maxStagedBytes]
+      properties:
+        sourceRecords: { type: integer, description: The account's records right now. }
+        staged: { type: integer, description: Staged records that are not omissions. }
+        omitted: { type: integer }
+        omittedFields: { type: integer }
+        pending: { type: integer, description: Source records with no staged record or a stale one. }
+        stagedBytes: { type: integer, format: int64 }
+        maxStagedBytes: { type: integer, format: int64 }
+
+    E2eeTransition:
+      type: object
+      required: [id, state, from, to, fromEpoch, epoch, deviceId, deviceName, createdAt, expiresAt, closedAt, progress, result]
+      properties:
+        id: { type: string, format: uuid }
+        state: { type: string, enum: [staging, committed, aborted, expired] }
+        from: { type: string, enum: [none, e2ee, e2ee_blinded] }
+        to: { type: string, enum: [none, e2ee, e2ee_blinded] }
+        fromEpoch: { type: integer }
+        epoch: { type: integer, description: '`fromEpoch + 1`.' }
+        deviceId: { type: string, format: uuid, description: The device that started it. }
+        deviceName: { type: string }
+        createdAt: { type: integer, format: int64, description: Unix milliseconds. }
+        expiresAt: { type: integer, format: int64, description: 'Unix milliseconds; `min(last successful upload or start + 24 h, createdAt + 72 h)`.' }
+        closedAt: { type: [integer, 'null'], format: int64 }
+        progress:
+          description: Only while `staging`.
+          oneOf:
+            - $ref: '#/components/schemas/E2eeTransitionProgress'
+            - type: 'null'
+        result:
+          description: Only when `committed` (the commit response).
+          oneOf:
+            - $ref: '#/components/schemas/E2eeResult'
+            - type: 'null'
+
+    E2eeTransitionSource:
+      type: object
+      required: [records, nextAfter, hasMore]
+      properties:
+        records:
+          type: array
+          items: { $ref: '#/components/schemas/SyncRecord' }
+        nextAfter: { type: integer, format: int64, description: The `seq` of the last record returned (or `after` when none). }
+        hasMore: { type: boolean }
+
+    E2eeStagedRecord:
+      type: object
+      description: |
+        The complete state of one source record in the new epoch (not an increment): stored as is at
+        the commit, without LWW merging. With `omit` the record is left out of the new epoch (the
+        user confirmed it); other members are then ignored.
+      required: [source]
+      properties:
+        source:
+          type: object
+          required: [kind, key, seq]
+          properties:
+            kind: { $ref: '#/components/schemas/RecordKind' }
+            key: { type: string, description: The source record's key. }
+            seq: { type: integer, format: int64, description: The `seq` of the source record this was made from. }
+        omit: { type: boolean }
+        key: { type: string, description: 'The new key: the source key between `none` and `e2ee`, a blinded key `^b[0-9a-f]{64}$` for a blinded target, a standard key when leaving blinded mode.' }
+        work: { type: string, pattern: '^[0-9a-f]{64}$', description: Only when leaving blinded mode, for `unit` records. }
+        unitRemoteId: { type: string, description: Only when leaving blinded mode, for `unit` records. }
+        fields:
+          type: object
+          additionalProperties: true
+          description: Envelopes of epoch `fromEpoch + 1` for an encrypted target, any JSON for `none`. For a blinded target the reserved `ident` field is required unless the record is a tombstone.
+        clocks:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/Hlc' }
+        deleted: { $ref: '#/components/schemas/DeletedRegister' }
+        cleared: { $ref: '#/components/schemas/Hlc' }
+        omitFields:
+          type: array
+          items: { type: string }
+          description: Source fields left out with the user's consent; `fields` plus `omitFields` must be exactly the source's fields (the reserved `ident` aside).
+
+    E2eeStageRequest:
+      type: object
+      required: [records]
+      properties:
+        works:
+          type: array
+          maxItems: 500
+          description: Work descriptors for records that leave a blinded account; they stay in the staging area until the commit.
+          items: { $ref: '#/components/schemas/WorkDescriptor' }
+        records:
+          type: array
+          maxItems: 500
+          items: { $ref: '#/components/schemas/E2eeStagedRecord' }
+
+    E2eeStageResponse:
+      type: object
+      required: [results, progress]
+      properties:
+        results:
+          type: array
+          items:
+            type: object
+            required: [kind, sourceKey, result]
+            properties:
+              kind: { $ref: '#/components/schemas/RecordKind' }
+              sourceKey: { type: string }
+              result:
+                type: string
+                enum:
+                  - staged
+                  - omitted
+                  - stale
+                  - source_missing
+                  - rejected:invalid_record
+                  - rejected:missing_clock
+                  - rejected:invalid_clock
+                  - rejected:clock_skew
+                  - rejected:invalid_key
+                  - rejected:unknown_work
+                  - rejected:e2ee_plaintext
+                  - rejected:e2ee_epoch
+                  - rejected:e2ee_key
+                  - rejected:metadata_mismatch
+                  - rejected:key_conflict
+                  - rejected:too_large
+        progress: { $ref: '#/components/schemas/E2eeTransitionProgress' }
+
+    E2eeResult:
+      type: object
+      required: [encryption, epoch, keyringVersion, seq, lastResetEpoch]
+      properties:
+        encryption: { type: string, enum: [none, e2ee, e2ee_blinded] }
+        epoch: { type: integer }
+        keyringVersion: { type: integer, description: 0 when the account has no keyring (mode none). }
+        seq: { type: integer, format: int64, description: The account's `sync_seq` after the commit or reset. }
+        lastResetEpoch: { type: integer, minimum: 0, description: "The account's latest reset epoch (0: never); a reset sets it to the new epoch." }
+
+    E2eeHandoffCreated:
+      type: object
+      required: [id, sas, expiresAt]
+      properties:
+        id: { type: string, format: uuid }
+        sas: { type: string, description: 'Six digits, for the UI preview; clients recompute it.' }
+        expiresAt: { type: integer, format: int64 }
+
+    E2eeHandoff:
+      type: object
+      required: [id, publicKey, deviceName, createdAt, expiresAt]
+      properties:
+        id: { type: string, format: uuid }
+        publicKey: { type: string }
+        deviceName: { type: string }
+        createdAt: { type: integer, format: int64 }
+        expiresAt: { type: integer, format: int64 }
+
+    Disclosure:
+      type: object
+      required: [work, disclosedAt]
+      properties:
+        work: { $ref: '#/components/schemas/WorkDescriptor' }
+        disclosedAt: { type: integer, format: int64 }
+
+    AcceptedShare:
+      allOf:
+        - $ref: '#/components/schemas/Share'
+        - type: object
+          required: [addedToLibrary]
+          properties:
+            addedToLibrary:
+              type: boolean
+              description: True only when this call made the server write the library record. False for an end-to-end encrypted account or an instance that requires encryption (the app adds the work itself) and when the work was already in the library (`inLibrary` tells).
 
     Instance:
       type: object
@@ -1752,14 +3281,49 @@ components:
             reviews: { type: boolean }
             visitorBrowsing: { type: boolean, description: 'Signed-out visitors can read work pages and reviews. Only true while reviews are on as well.' }
             email: { type: boolean, description: True when the server can send mail (verification, password reset). }
+            passkeys: { type: boolean, description: Passkey sign-in works (setting on and PUBLIC_URL allows WebAuthn). }
+            passwordless: { type: boolean, description: Accounts may be created and kept with a passkey only. }
+            e2ee: { $ref: '#/components/schemas/E2eePolicy' }
+        authMethods:
+          type: array
+          description: '`password`, and `passkey` while passkeys work.'
+          items: { type: string, enum: [password, passkey] }
+        appAuth:
+          type: object
+          description: Where the app's browser hand-off lives (docs/spec/passkey.md section 10).
+          required: [authorizePath, tokenPath]
+          properties:
+            authorizePath: { type: string, example: /app-auth }
+            tokenPath: { type: string, example: /api/v1/auth/app/token }
 
     DeviceInfo:
       type: object
       required: [name, platform]
       properties:
         name: { type: string, minLength: 1, maxLength: 64 }
-        platform: { type: string, enum: [android, ios, desktop, web] }
+        platform: { type: string, enum: [android, ios, desktop] }
         appVersion: { type: string, maxLength: 64 }
+        installationId:
+          type: string
+          format: uuid
+          description: |
+            The app's stable installation id (generated once, kept across sign-outs). Not a UUID, or the empty string: 400
+            `bad_request`. Together with `installationSecret` it lets a repeat sign-in claim the existing
+            device (see below); on its own it proves nothing. Absent: every sign-in creates a new device
+            (old apps). docs/spec/passkey.md section 15.
+        installationSecret:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: |
+            32 random bytes, base64url without padding, generated once and kept in secure storage with
+            the installation id. The server stores only its SHA-256. A device is claimed again (same
+            device `id`, new session, the old session's tokens stop working) only when a device is found
+            by all three of the user, the installation id and the secret's hash (constant-time check) and
+            the user has not signed it out or deleted it; a different secret of the same installation id
+            is just another device and is never touched; in every other case (no secret, a wrong secret, a row without a
+            hash, a deleted device) the answer is an ordinary new device, indistinguishable from a new
+            installation. Malformed (not exactly 43 base64url characters, the empty string included): 422 `validation_failed`. Absent (a missing field, not an empty one) while `installationId` is given:
+            treated as a new installation (not an error). Ignored without `installationId`. In `/web/app-auth/complete` (the address-bar hand-off) the secret is ignored: send it in the token exchange.
 
     RegisterRequest:
       type: object
@@ -1784,11 +3348,104 @@ components:
 
     Tokens:
       type: object
-      required: [accessToken, accessTokenExpiresAt, refreshToken]
+      required: [accessToken, accessTokenExpiresAt, refreshToken, userId, sessionId, refreshGraceSeconds, refreshAttemptIds]
       properties:
         accessToken: { type: string }
         accessTokenExpiresAt: { type: integer, format: int64, description: Unix milliseconds. }
         refreshToken: { type: string }
+        refreshAttemptIds:
+          type: boolean
+          description: |
+            True: this server records `refreshAttemptId` and answers a late repeat of the same attempt with
+            401 `refresh_retry_expired` instead of revoking the device (docs/spec/passkey.md section 16).
+            Missing (older servers) counts as false; a client relies on the guarantee only while true.
+        refreshGraceSeconds:
+          type: integer
+          minimum: 0
+          description: |
+            How long a lost answer to a refresh may be retried with the same refresh token and the same
+            `installationSecret` (the retry returns the same new refresh token, see `refresh`). Above 0
+            only when the server's grace is on (`SHINSOU_REFRESH_GRACE`) and this device is bound to an
+            installation secret; the value is the grace in whole seconds, rounded down (a grace under one second
+            is announced as 0); otherwise 0, and the client must not retry. In the answers of login,
+            register, the passkey logins, `/auth/app/token` (login and register) and `refresh`.
+        userId: { type: string, format: uuid, description: The account the tokens belong to. }
+        sessionId: { type: string, format: uuid, description: 'The sign-in (devices.session_id): signing in again on the same device changes it and ends the earlier access tokens; a refresh keeps it.' }
+
+    AppAuthCompleteRequest:
+      type: object
+      required: [intent, redirectUri, codeChallenge, state, device]
+      properties:
+        intent: { type: string, enum: [login, register, enroll, prf, reauth] }
+        redirectUri: { type: string, description: 'shinsou://auth/callback or http://127.0.0.1:<port>/callback' }
+        codeChallenge: { type: string, pattern: '^[A-Za-z0-9_-]{43}$', description: 'base64url(SHA-256(code_verifier))' }
+        state: { type: string, pattern: '^[A-Za-z0-9._~-]{1,256}$' }
+        device: { $ref: '#/components/schemas/AppAuthCompleteDevice' }
+        sealedPrf: { type: string, description: 'b64u crypto_box_seal of the PRF key to the app''s one-time key, 64-4096 bytes decoded.' }
+        ceremonyId: { type: string, format: uuid }
+        credential: { type: object, additionalProperties: true, description: Passkey assertion from /web/reauth/options. }
+
+    AppAuthCompleteDevice:
+      type: object
+      required: [name, platform]
+      description: |
+        The device of a browser hand-off. It carries the installation id only: the secret never goes
+        through the address bar or this call (a `installationSecret` member is ignored, whatever its
+        type); the app sends it in the token exchange (`AppTokenRequest`).
+      properties:
+        name: { type: string, minLength: 1, maxLength: 64 }
+        platform: { type: string, enum: [android, ios, desktop] }
+        appVersion: { type: string, maxLength: 64 }
+        installationId:
+          type: string
+          format: uuid
+          description: "The app's installation id. Not a UUID, or the empty string: 400 `bad_request`."
+
+    AppAuthCompleteResponse:
+      type: object
+      required: [redirectUrl]
+      properties:
+        redirectUrl: { type: string, description: 'redirectUri?code=...&state=...' }
+
+    AppTokenRequest:
+      type: object
+      required: [code, code_verifier, redirect_uri]
+      properties:
+        code: { type: string }
+        code_verifier: { type: string, pattern: '^[A-Za-z0-9._~-]{43,128}$' }
+        redirect_uri: { type: string }
+        installationSecret:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: |
+            Optional. The app's installation secret (32 random bytes, base64url without padding, exactly
+            43 characters). It is sent here, never in the browser's address: the `device` of
+            `/web/app-auth/complete` carries the installation id only (a secret there is ignored). The
+            exchange claims the account's earlier device only when the code's installation id and this
+            secret's hash match a device the user has not signed out or deleted; absent, `null` (the same
+            as absent), wrong or unknown: a new device, no different from a new installation. Present but
+            malformed (a string that is not 43 base64url characters, the empty string included, or a value
+            that is not a string at all): 422 `validation_failed`, checked before the code is used (it is
+            not burned).
+
+    AppTokenResponse:
+      description: A full Session (with userId and sessionId) plus `intent` for login and register; only intent, sealedPrf and credentialId for enroll and prf; intent, ok and credentialId for reauth.
+      oneOf:
+        - allOf:
+            - $ref: '#/components/schemas/Session'
+            - type: object
+              required: [intent]
+              properties:
+                intent: { type: string, enum: [login, register] }
+                sealedPrf: { type: string }
+                credentialId: { type: string, description: b64u of the credential that produced the PRF result. }
+        - type: object
+          required: [intent]
+          properties:
+            intent: { type: string, enum: [enroll, prf, reauth] }
+            ok: { type: boolean, description: 'true only for intent reauth.' }
+            sealedPrf: { type: string }
+            credentialId: { type: string, description: b64u of the credential that produced the PRF result. }
 
     Session:
       allOf:
@@ -1812,6 +3469,10 @@ components:
         emailVerified: { type: boolean }
         role: { type: string, enum: [user, moderator, admin] }
         createdAt: { type: integer, format: int64 }
+        hasPassword: { type: boolean, description: False for a passkey-only account. }
+        passkeyCount: { type: integer }
+        encryption: { type: string, enum: [none, e2ee, e2ee_blinded], description: The account's end-to-end encryption mode. }
+        epoch: { type: integer, minimum: 0, description: The account's sync epoch (docs/spec/e2ee.md). }
 
     Device:
       type: object
@@ -1828,6 +3489,125 @@ components:
         createdAt: { type: integer, format: int64 }
         lastSeenAt: { type: integer, format: int64 }
         current: { type: boolean, description: True for the device making the request. }
+
+    ChangePasswordRequest:
+      type: object
+      required: [newPassword]
+      properties:
+        currentPassword: { type: string, description: Required when the account has a password. }
+        newPassword: { type: string, minLength: 8, maxLength: 256 }
+
+    PasskeyOptions:
+      type: object
+      required: [ceremonyId, publicKey]
+      properties:
+        ceremonyId: { type: string, format: uuid, description: Valid for 5 minutes, single use. }
+        publicKey:
+          type: object
+          description: PublicKeyCredentialCreationOptions or PublicKeyCredentialRequestOptions as JSON.
+          additionalProperties: true
+
+    PasskeyCeremony:
+      type: object
+      required: [ceremonyId, credential]
+      properties:
+        ceremonyId: { type: string, format: uuid }
+        credential:
+          type: object
+          description: The PublicKeyCredential the browser produced (`toJSON()`).
+          additionalProperties: true
+
+    PasskeyRegisterVerifyRequest:
+      allOf:
+        - $ref: '#/components/schemas/PasskeyCeremony'
+        - type: object
+          properties:
+            name: { type: string, maxLength: 64, description: Defaults to `Passkey N`. }
+
+    PasskeyLoginRequest:
+      allOf:
+        - $ref: '#/components/schemas/PasskeyCeremony'
+        - type: object
+          required: [device]
+          properties:
+            device: { $ref: '#/components/schemas/DeviceInfo' }
+
+    WebPasskeyLoginRequest:
+      allOf:
+        - $ref: '#/components/schemas/PasskeyCeremony'
+        - type: object
+          properties:
+            deviceName: { type: string, maxLength: 64 }
+            attemptId: { type: string, pattern: '^[A-Za-z0-9_-]{16,64}$', description: 'Optional. A random id the client makes for this sign-in attempt. The session keeps it and `/web/refresh` answers it, so a client that lost the answer (a timeout) can tell whether the session in its cookie is the one this attempt made. Other values: 422.' }
+
+    PasskeySignupOptionsRequest:
+      type: object
+      required: [username]
+      properties:
+        username: { type: string, pattern: '^[a-z0-9_]{3,32}$' }
+        email: { type: [string, 'null'], format: email }
+        inviteCode: { type: [string, 'null'] }
+        setupCode: { type: [string, 'null'] }
+
+    PasskeySignupVerifyRequest:
+      allOf:
+        - $ref: '#/components/schemas/PasskeyCeremony'
+        - type: object
+          required: [device]
+          properties:
+            name: { type: string, maxLength: 64 }
+            inviteCode: { type: [string, 'null'] }
+            setupCode: { type: [string, 'null'] }
+            device: { $ref: '#/components/schemas/DeviceInfo' }
+
+    WebPasskeySignupVerifyRequest:
+      allOf:
+        - $ref: '#/components/schemas/PasskeyCeremony'
+        - type: object
+          properties:
+            name: { type: string, maxLength: 64 }
+            inviteCode: { type: [string, 'null'] }
+            setupCode: { type: [string, 'null'] }
+            deviceName: { type: string, maxLength: 64 }
+            attemptId: { type: string, pattern: '^[A-Za-z0-9_-]{16,64}$', description: 'Optional. A random id the client makes for this sign-in attempt. The session keeps it and `/web/refresh` answers it, so a client that lost the answer (a timeout) can tell whether the session in its cookie is the one this attempt made. Other values: 422.' }
+
+    ReauthRequest:
+      type: object
+      description: '`password`, or `ceremonyId` and `credential` from `/reauth/options`.'
+      properties:
+        password: { type: string }
+        ceremonyId: { type: string, format: uuid }
+        credential: { type: object, additionalProperties: true }
+
+    Passkey:
+      type: object
+      required: [id, credentialId, name, createdAt, prfCapable, backupEligible, backupState, transports]
+      properties:
+        id: { type: string, format: uuid }
+        credentialId: { type: string, description: base64url. }
+        name: { type: string }
+        createdAt: { type: integer, format: int64 }
+        lastUsedAt: { type: [integer, 'null'], format: int64 }
+        prfCapable: { type: boolean, description: The authenticator reported `prf.enabled` at registration. }
+        backupEligible: { type: boolean }
+        backupState: { type: boolean }
+        transports: { type: array, items: { type: string } }
+        aaguid: { type: [string, 'null'] }
+
+    RecoveryRedeemRequest:
+      type: object
+      required: [token, newPassword]
+      properties:
+        token: { type: string }
+        newPassword: { type: string, minLength: 8, maxLength: 256 }
+
+    RecoveryLink:
+      type: object
+      required: [token, url, expiresAt]
+      properties:
+        token: { type: string }
+        url: { type: string, description: '`<PUBLIC_URL>/recover#token=…`' }
+        expiresAt: { type: integer, format: int64 }
 
     Hlc:
       type: string
@@ -1910,9 +3690,21 @@ components:
 
     PushResult:
       type: object
+      description: |
+        `results` of a push are matched to the request's `records` by **position** (the array order),
+        never by `(kind, key)`. `kind` and `key` echo the request for readability; a value the database
+        cannot hold (a NUL character or invalid UTF-8) is echoed with each such character replaced by
+        U+FFFD, so two different request keys can echo the same text. A replayed batch returns the
+        stored response unchanged.
       required: [kind, key, result]
       properties:
-        kind: { $ref: '#/components/schemas/RecordKind' }
+        kind:
+          type: string
+          description: |
+            The request's kind, echoed. Known values: `library`, `unit`, `progress`, `history`, `category`,
+            `repository`, `setting`, `package`. The set may grow, and a record answered
+            `rejected:invalid_record` echoes whatever kind was sent (with unstorable characters replaced
+            by U+FFFD): clients must not parse it as a closed enum.
         key: { type: string }
         result:
           type: string
@@ -1926,6 +3718,9 @@ components:
             - rejected:invalid_key
             - rejected:unknown_work
             - rejected:quota_exceeded
+            - rejected:e2ee_plaintext
+            - rejected:e2ee_epoch
+            - rejected:e2ee_key
         record:
           description: The merged state, present unless rejected.
           $ref: '#/components/schemas/SyncRecord'
@@ -1964,13 +3759,32 @@ components:
 
     ChangesResponse:
       type: object
-      required: [records, nextSince, hasMore]
+      required: [records, nextSince, hasMore, seq]
       properties:
         records:
           type: array
           items: { $ref: '#/components/schemas/SyncRecord' }
         nextSince: { type: integer, format: int64 }
         hasMore: { type: boolean }
+        pullCursor:
+          type: string
+          maxLength: 512
+          description: |
+            On a snapshot page of a full pull that has a successor (`hasMore: true`): the cursor of the
+            next page (send it as `pull` with `since = nextSince`). Opaque; idle TTL 1 hour, 24 hours in
+            all. Absent on every other page, the last snapshot page included.
+        pullCheckpoint:
+          type: integer
+          format: int64
+          description: |
+            On the last page of a snapshot only: `startSeq`, the account's `sync_seq` when the pull
+            began. `nextSince` equals it. Pull ordinary increments from here (the catch-up).
+        seq:
+          type: integer
+          format: int64
+          description: |
+            The account's `sync_seq`, read in the same snapshot as this page. Every record with
+            `seq` up to it has been committed (informational; docs/spec/e2ee.md section 10.8).
 
     WebRegisterRequest:
       type: object
@@ -1985,6 +3799,7 @@ components:
           type: [string, 'null']
           maxLength: 64
           description: Shown in the device list. Defaults to a name derived from the User-Agent.
+        attemptId: { type: string, pattern: '^[A-Za-z0-9_-]{16,64}$', description: 'Optional. A random id the client makes for this sign-in attempt. The session keeps it and `/web/refresh` answers it, so a client that lost the answer (a timeout) can tell whether the session in its cookie is the one this attempt made. Other values: 422.' }
 
     WebLoginRequest:
       type: object
@@ -1993,13 +3808,18 @@ components:
         username: { type: string }
         password: { type: string }
         deviceName: { type: [string, 'null'], maxLength: 64 }
+        attemptId: { type: string, pattern: '^[A-Za-z0-9_-]{16,64}$', description: 'Optional. A random id the client makes for this sign-in attempt. The session keeps it and `/web/refresh` answers it, so a client that lost the answer (a timeout) can tell whether the session in its cookie is the one this attempt made. Other values: 422.' }
 
     WebTokens:
       type: object
-      required: [accessToken, accessTokenExpiresAt]
+      required: [accessToken, accessTokenExpiresAt, userId, sessionId]
       properties:
         accessToken: { type: string, description: Send as a bearer token; keep it in memory only. }
         accessTokenExpiresAt: { type: integer, format: int64, description: Unix milliseconds. }
+        userId: { type: string, format: uuid, description: 'The account of the session cookie. A client compares it (and sessionId) with the sign-in it holds: another tab that signed in as someone else changes the shared cookie.' }
+        sessionId: { type: string, format: uuid, description: The sign-in; changes when the same browser signs in again, not on refresh. }
+        attemptId: { type: string, description: 'The sign-in attempt id the session was created with (absent when it had none). Compare it with the id of your own attempt before taking the session for the one you just made.' }
+        sessionExpiresAt: { type: integer, format: int64, description: 'Unix milliseconds: the absolute limit of the web session (SHINSOU_WEB_SESSION_MAX). The idle limit may end it earlier.' }
 
     WebSession:
       allOf:
@@ -2026,6 +3846,13 @@ components:
       required: [exportedAt, user, devices, works, records]
       properties:
         exportedAt: { type: integer, format: int64 }
+        encryption: { type: string, enum: [none, e2ee, e2ee_blinded] }
+        epoch: { type: integer }
+        keyring:
+          description: The stored keyring (ciphertext only), or null.
+          oneOf:
+            - $ref: '#/components/schemas/Keyring'
+            - type: 'null'
         instance:
           type: object
           properties:
@@ -2158,6 +3985,20 @@ components:
         records: { type: integer }
         works: { type: integer }
         emailAvailable: { type: boolean, description: True when SMTP is configured. }
+        passkeys:
+          type: object
+          required: [enabled, available, rpId, storedRpId, rpIdChanged, credentials, passkeyOnlyUsers]
+          properties:
+            enabled: { type: boolean, description: The `passkeys` setting. }
+            available: { type: boolean, description: PUBLIC_URL allows WebAuthn (https, or http on localhost). }
+            unavailable: { type: string, description: Why not, when `available` is false. }
+            rpId: { type: string }
+            storedRpId: { type: string, description: The RP ID passkeys were registered under ('' before the first run). }
+            rpIdChanged:
+              type: boolean
+              description: PUBLIC_URL moved to another host; existing passkeys stop working until `POST /admin/passkeys/rp-id/accept` (or reverting).
+            credentials: { type: integer }
+            passkeyOnlyUsers: { type: integer }
 
     AdminUser:
       type: object
@@ -2198,7 +4039,7 @@ components:
 
     InstanceSettings:
       type: object
-      required: [name, description, registration, emailVerification, termsUrl, privacyUrl, contact, sharing, reviews, visitorBrowsing]
+      required: [name, description, registration, emailVerification, termsUrl, privacyUrl, contact, sharing, reviews, visitorBrowsing, passkeys, passwordless, e2ee, e2eeBlinding, e2eeSocial]
       properties:
         name: { type: string, minLength: 1, maxLength: 80 }
         description: { type: string, maxLength: 500 }
@@ -2210,6 +4051,11 @@ components:
         sharing: { type: string, enum: [enabled, disabled], description: Whether users can share works with each other. }
         reviews: { type: string, enum: [enabled, disabled], description: Whether users can write and read reviews. }
         visitorBrowsing: { type: string, enum: [enabled, disabled], description: Whether signed-out visitors can read work pages and reviews (needs reviews enabled to take effect). }
+        passkeys: { type: string, enum: [enabled, disabled], description: Passkey sign-in, registration and adding. Existing passkeys can still be listed and deleted while disabled. }
+        passwordless: { type: string, enum: [enabled, disabled], description: Creating accounts with a passkey only and removing the password. }
+        e2ee: { type: string, enum: [disabled, optional, required], description: 'End-to-end encryption. disabled stops new setups (encrypted accounts keep syncing and may go back to none); required stops sync for unencrypted accounts until they set it up.' }
+        e2eeBlinding: { type: string, enum: [user, required, disabled], description: Whether an encrypted account may or must blind its record keys. }
+        e2eeSocial: { type: string, enum: [disclose, disabled], description: 'Sharing and reviews of blinded accounts: disclose allows disclosing works, disabled refuses their writes (403 e2ee_social_disabled).' }
 
     InstanceSettingsPatch:
       type: object
@@ -2226,6 +4072,17 @@ components:
         sharing: { type: [string, 'null'], enum: [enabled, disabled, null] }
         reviews: { type: [string, 'null'], enum: [enabled, disabled, null] }
         visitorBrowsing: { type: [string, 'null'], enum: [enabled, disabled, null] }
+        passkeys: { type: [string, 'null'], enum: [enabled, disabled, null] }
+        passwordless: { type: [string, 'null'], enum: [enabled, disabled, null] }
+        e2ee: { type: [string, 'null'], enum: [disabled, optional, required, null] }
+        e2eeBlinding: { type: [string, 'null'], enum: [user, required, disabled, null] }
+        e2eeSocial: { type: [string, 'null'], enum: [disclose, disabled, null] }
+        confirm:
+          type: boolean
+          description: Required to switch `e2ee` to `required` (409 `confirmation_required` with `affectedUsers` otherwise). Not a setting; the change is audited as `settings.e2ee_required`.
+        force:
+          type: boolean
+          description: Required to set `passkeys` to `disabled` while accounts without a password exist (409 `passkey_only_users_exist` with `count` otherwise); those accounts can no longer sign in.
 
     AdminSettings:
       type: object

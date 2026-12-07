@@ -471,16 +471,24 @@ func (s *Service) Put(ctx context.Context, me uuid.UUID, hash string, rating *in
 		}
 		var (
 			workID    int64
-			inLibrary bool
+			inLibrary bool // a plaintext library record, or a disclosure of a blinded account
+			blinded   bool
 		)
-		err = tx.QueryRow(ctx, `select w.id, exists(select 1 from sync_records sr
-				where sr.user_id = $1 and sr.kind = 'library' and sr.key = w.hash and not sr.is_deleted)
-			from works w where w.hash = $2`, me, hash).Scan(&workID, &inLibrary)
+		err = tx.QueryRow(ctx, `select w.id,
+				exists(select 1 from sync_records sr
+					where sr.user_id = $1 and sr.kind = 'library' and sr.key = w.hash and not sr.is_deleted)
+				or exists(select 1 from work_disclosures d where d.user_id = $1 and d.work_id = w.id),
+				(select encryption = 'e2ee_blinded' from users where id = $1)
+			from works w where w.hash = $2`, me, hash).Scan(&workID, &inLibrary, &blinded)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errNoWork()
 		}
 		if err != nil {
 			return err
+		}
+		// A blinded account that withdrew its disclosure keeps the review but cannot edit it.
+		if blinded && !inLibrary {
+			return apierr.New(http.StatusUnprocessableEntity, "unknown_work", "disclose the work first")
 		}
 		// Only a real change moves updated_at, so saving the same text again does not mark the review as edited.
 		err = tx.QueryRow(ctx, `update reviews set rating = $3, body = $4, spoiler = $5,

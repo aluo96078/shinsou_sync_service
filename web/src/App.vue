@@ -9,6 +9,8 @@ import { instanceName, reviewsFeature, sharingFeature, verificationPolicy } from
 import { loginLocation } from '@/router'
 import { clearPendingShares, pendingShares, refreshPendingShares } from '@/stores/shares'
 import { useResendVerification } from '@/lib/useResend'
+import ReauthDialog from '@/components/ReauthDialog.vue'
+import { lockVault } from '@/stores/e2ee'
 
 const route = useRoute()
 const router = useRouter()
@@ -23,6 +25,8 @@ const titleKeys: Record<string, MessageKey> = {
   'forgot-password': 'forgot.title',
   'reset-password': 'reset.title',
   'verify-email': 'verify.title',
+  recover: 'recover.title',
+  'app-auth': 'appAuth.title',
   library: 'library.title',
   account: 'account.title',
   devices: 'devices.title',
@@ -54,6 +58,12 @@ watch(
     else clearPendingShares()
   },
   { immediate: true },
+)
+
+// The decrypted library and the key only live while the same account stays signed in.
+watch(
+  () => user.value?.id,
+  () => lockVault(),
 )
 
 // Unverified-email banner: shown while the policy asks for verification and the address is open.
@@ -151,4 +161,5 @@ function onTheme(e: Event): void {
   <main id="main" class="main" tabindex="-1">
     <RouterView />
   </main>
+  <ReauthDialog />
 </template>
