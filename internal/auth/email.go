@@ -201,21 +201,37 @@ func (s *Service) ChangeEmail(ctx context.Context, p *Principal, email *string, 
 	if err != nil {
 		return nil, err
 	}
-	var hash string
-	if err := s.pool.QueryRow(ctx, `select password_hash from users where id = $1`, p.UserID).Scan(&hash); err != nil {
+	verified, err := s.confirmSensitive(ctx, p, password)
+	if err != nil {
 		return nil, err
 	}
-	if !s.hasher.Verify(password, hash) {
-		return nil, errInvalidCredentials()
-	}
-	_, verification, name := s.policy()
-	if next == nil && verification == config.EmailRequired {
-		return nil, apierr.New(http.StatusUnprocessableEntity, "email_required", "an email address is required on this server")
-	}
-	var token string
+	var (
+		token string
+		name  string
+	)
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockPolicy(ctx, tx); err != nil {
+			return err
+		}
+		c, err := s.LockCaller(ctx, tx, p, false)
+		if err != nil {
+			return err
+		}
+		// The verification policy is read from the settings rows inside this transaction, not from
+		// the cache, so an address cannot be removed under a policy that no longer allows it.
+		_, verification, instName, err := s.policyIn(ctx, tx)
+		if err != nil {
+			return err
+		}
+		name = instName
+		if next == nil && verification == config.EmailRequired {
+			return apierr.New(http.StatusUnprocessableEntity, "email_required", "an email address is required on this server")
+		}
+		if err := s.confirmedUnderLock(c, verified); err != nil {
+			return err
+		}
 		var cur *string
-		if err := tx.QueryRow(ctx, `select email from users where id = $1 for update`, p.UserID).Scan(&cur); err != nil {
+		if err := tx.QueryRow(ctx, `select email from users where id = $1`, p.UserID).Scan(&cur); err != nil {
 			return err
 		}
 		if (cur == nil && next == nil) || (cur != nil && next != nil && strings.EqualFold(*cur, *next)) {
@@ -272,16 +288,26 @@ func (s *Service) ForgotPassword(ctx context.Context, email string) error {
 	if addr == nil {
 		return apierr.Validation("email address is not valid")
 	}
-	_, verification, name := s.policy()
-	var token string
+	var (
+		token string
+		name  string
+	)
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockPolicy(ctx, tx); err != nil {
+			return err
+		}
+		_, verification, instName, err := s.policyIn(ctx, tx)
+		if err != nil {
+			return err
+		}
+		name = instName
 		var (
 			id       uuid.UUID
 			stored   string
 			verified bool
 			status   string
 		)
-		err := tx.QueryRow(ctx, `select id, email, email_verified, status from users where lower(email) = lower($1) for update`, *addr).
+		err = tx.QueryRow(ctx, `select id, email, email_verified, status from users where lower(email) = lower($1) for update`, *addr).
 			Scan(&id, &stored, &verified, &status)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
@@ -321,7 +347,10 @@ func (s *Service) ResetPassword(ctx context.Context, token, newPassword string) 
 	if err != nil {
 		return err
 	}
-	var failure error
+	var (
+		failure error
+		notify  uuid.UUID
+	)
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var (
 			userID    uuid.UUID
@@ -357,19 +386,43 @@ func (s *Service) ResetPassword(ctx context.Context, token, newPassword string) 
 			email_verified = email_verified or $3 where id = $1`, userID, hash, matches); err != nil {
 			return err
 		}
+		notify = userID
+		if err := auditTx(ctx, tx, &userID, "password.reset", "user", userID.String(), nil); err != nil {
+			return err
+		}
 		return RevokeUserDevices(ctx, tx, userID)
 	})
 	if err != nil {
 		return err
 	}
+	if failure == nil && notify != uuid.Nil {
+		s.securityMail(ctx, notify, mail.EventPasswordReset)
+	}
 	return failure
 }
 
 // RevokeUserDevices signs the user out on every device and drops their refresh tokens.
+//
+// Lock order of everything that touches hand-off codes: users -> app_auth_codes -> devices. The
+// user row is locked here (a no-op for the callers that already hold it), then the codes, then
+// the devices.
 func RevokeUserDevices(ctx context.Context, tx pgx.Tx, userID uuid.UUID) error {
+	if _, err := tx.Exec(ctx, `select 1 from users where id = $1 for update`, userID); err != nil {
+		return err
+	}
+	// Unredeemed app hand-off codes die with the sessions that issued them.
+	if _, err := tx.Exec(ctx, `delete from app_auth_codes where user_id = $1`, userID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `update devices set revoked_at = now() where user_id = $1 and revoked_at is null`, userID); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `delete from refresh_tokens where device_id in (select id from devices where user_id = $1)`, userID)
-	return err
+	if _, err := tx.Exec(ctx, `delete from refresh_tokens where device_id in (select id from devices where user_id = $1)`, userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `delete from web_sessions where user_id = $1`, userID); err != nil {
+		return err
+	}
+	// Every device is gone, so is the staging transition one of them started (see revokeDevice).
+	return abortStaging(ctx, tx, "user_id = $1", userID)
 }

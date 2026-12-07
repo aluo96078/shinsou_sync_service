@@ -18,6 +18,24 @@ const (
 // ErrInvalid is returned for any malformed timestamp.
 var ErrInvalid = errors.New("invalid hlc timestamp")
 
+// ErrOverflow is returned by Successor when no larger timestamp can be represented.
+var ErrOverflow = errors.New("hlc timestamp overflow")
+
+// Successor returns the smallest timestamp of the same device that is greater than t: the counter
+// plus one, or, when the counter is at MaxCounter, the next millisecond with counter 0.
+func Successor(t Timestamp) (Timestamp, error) {
+	if t.Counter < MaxCounter {
+		t.Counter++
+		return t, nil
+	}
+	if t.Millis >= MaxMillis {
+		return Timestamp{}, ErrOverflow
+	}
+	t.Millis++
+	t.Counter = 0
+	return t, nil
+}
+
 var pattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,15}):(0|[1-9][0-9]{0,9}):([A-Za-z0-9_-]{1,64})$`)
 
 // Timestamp is one HLC value. The zero value is not a valid timestamp.

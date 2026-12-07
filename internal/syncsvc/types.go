@@ -40,13 +40,19 @@ type PushDeleted struct {
 
 // PushRecord is one pushed record.
 type PushRecord struct {
-	Kind         string                     `json:"kind"`
-	Key          string                     `json:"key"`
-	Work         string                     `json:"work,omitempty"`
-	UnitRemoteID *string                    `json:"unitRemoteId,omitempty"`
-	Fields       map[string]json.RawMessage `json:"fields,omitempty"`
-	Clocks       map[string]string          `json:"clocks,omitempty"`
-	Deleted      *PushDeleted               `json:"deleted,omitempty"`
+	Kind         string            `json:"kind"`
+	Key          string            `json:"key"`
+	Work         string            `json:"work,omitempty"`
+	UnitRemoteID *string           `json:"unitRemoteId,omitempty"`
+	Fields       FieldMap          `json:"fields,omitempty"`
+	Clocks       map[string]string `json:"clocks,omitempty"`
+	Deleted      *PushDeleted      `json:"deleted,omitempty"`
+	// Invalid is set while decoding (never read from the request): the record object repeats a member
+	// name (the outer `fields` included), or a value in `fields` fails the number rules. Such a record
+	// is refused as rejected:invalid_record before any other check.
+	Invalid bool `json:"-"`
+	// InvalidResult is the result for an Invalid record: invalid_record unless it names a better one.
+	InvalidResult string `json:"-"`
 }
 
 // PushRequest is the body of POST /sync/push.
@@ -83,6 +89,11 @@ const (
 	ResultInvalidKey    = "rejected:invalid_key"
 	ResultUnknownWork   = "rejected:unknown_work"
 	ResultQuotaExceeded = "rejected:quota_exceeded"
+
+	// E2EE outcomes (docs/spec/e2ee.md section 9).
+	ResultE2EEPlaintext = "rejected:e2ee_plaintext"
+	ResultE2EEEpoch     = "rejected:e2ee_epoch"
+	ResultE2EEKey       = "rejected:e2ee_key"
 )
 
 // PushResponse is the body returned by POST /sync/push.
@@ -96,4 +107,24 @@ type ChangesResponse struct {
 	Records   []SyncRecord `json:"records"`
 	NextSince int64        `json:"nextSince"`
 	HasMore   bool         `json:"hasMore"`
+	// Seq is the user's sync_seq in the snapshot this page was read from. The records of all pages
+	// of one pull up to the last one (hasMore false) are exactly those with seq <= the last page's
+	// Seq (docs/spec/e2ee.md section 10.8). It is informational.
+	Seq int64 `json:"seq"`
+	// PullCursor is the cursor of the next snapshot page of a full pull (present on every page of the
+	// snapshot that has a successor).
+	PullCursor string `json:"pullCursor,omitempty"`
+	// PullCheckpoint is startSeq, on the last page of a snapshot only; the catch-up starts there.
+	PullCheckpoint *int64 `json:"pullCheckpoint,omitempty"`
+}
+
+// FieldMap is the `fields` object of a request record. It decodes as a plain map; what a repeated or
+// invalid member means is decided by the record's pre-scan (decode.go) before the typed decode.
+type FieldMap map[string]json.RawMessage
+
+// badValue reports a value that is invalid (not valid UTF-8 JSON text, or a number that cannot be
+// stored). A value over the scan limit is not "invalid" here: it is refused later as too large, so the
+// two answers stay apart.
+func badValue(raw []byte) bool {
+	return len(raw) <= lww.MaxValueInput && !lww.ValidValue(raw)
 }

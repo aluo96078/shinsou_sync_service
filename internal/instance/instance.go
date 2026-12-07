@@ -251,3 +251,33 @@ func SetRole(ctx context.Context, pool *pgxpool.Pool, username, role string) err
 	}
 	return nil
 }
+
+// CheckSetupCode reports whether code is the current setup code, without consuming it.
+func CheckSetupCode(ctx context.Context, q interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}, code string) (bool, error) {
+	var raw []byte
+	err := q.QueryRow(ctx, `select value from instance_settings where key = $1`, keySetupCodeHash).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var stored string
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		return false, err
+	}
+	want, err := hex.DecodeString(stored)
+	return err == nil && subtle.ConstantTimeCompare(want, HashCode(code)) == 1, nil
+}
+
+// CheckInvite reports whether an invite code could be used right now, without using it.
+func CheckInvite(ctx context.Context, q interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}, code string) (bool, error) {
+	var ok bool
+	err := q.QueryRow(ctx, `select exists (select 1 from invites where code_hash = $1 and uses < max_uses
+		and (expires_at is null or expires_at > now()))`, HashCode(code)).Scan(&ok)
+	return ok, err
+}

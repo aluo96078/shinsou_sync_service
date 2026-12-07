@@ -40,6 +40,16 @@ func TestAdminCommands(t *testing.T) {
 	if out, err := runCmd("admin", "set-role", "ALICE", "admin"); err != nil || !strings.Contains(out, "admin") {
 		t.Fatalf("set-role = %q, %v", out, err)
 	}
+	t.Setenv("SHINSOU_PUBLIC_URL", "https://sync.example.com")
+	if _, err := runCmd("admin", "recovery-link"); err == nil {
+		t.Fatal("recovery-link needs a username")
+	}
+	if _, err := runCmd("admin", "recovery-link", "ghost"); err == nil {
+		t.Fatal("recovery-link for an unknown user must fail")
+	}
+	if out, err := runCmd("admin", "recovery-link", "ALICE"); err != nil || !strings.HasPrefix(out, "https://sync.example.com/recover#token=shrec_") {
+		t.Fatalf("recovery-link = %q, %v", out, err)
+	}
 	// With an administrator present the setup code can no longer be reset.
 	if _, err := runCmd("admin", "reset-setup-code"); err == nil {
 		t.Fatal("reset-setup-code must fail once an admin exists")

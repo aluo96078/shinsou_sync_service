@@ -1,0 +1,495 @@
+{
+  "spec": "docs/spec/e2ee.md",
+  "version": 1,
+  "notes": "所有 hex 欄位為小寫十六進位；wire 字串（envelope、nonce、ct、sealed…）為 base64url 無補位。crypto_box_seal 每次加密都會用隨機臨時金鑰，因此 sealedPrf 與 handoff 只提供一筆已知密文加上收件者私鑰，其他語言只需驗證『解開』得到預期明文，不必重現密文。passphrase 欄位為 NFD 輸入（e + U+0301），實作必須先做 NFC 再進 Argon2id；passphraseNFC 是預期的正規化結果。向量使用小參數 t=2 m=65536，正式預設是 t=3 m=262144。openFieldFail 與 unwrapFail 內的每一筆都必須解密失敗；malformedEnvelopes 都必須被格式檢查拒絕。",
+  "inputs": {
+    "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+    "epoch": 3,
+    "amkHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "recoveryKeyHex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    "passphrase": "café 密語",
+    "passphraseNFC": "café 密語",
+    "prfOutputHex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "credentialIdHex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3",
+    "userHandleHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+    "recipientSecretKeyHex": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+    "recipientPublicKeyHex": "675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52f",
+    "newDeviceSecretKeyHex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+    "newDevicePublicKeyHex": "493e82fc74464a59268817623d2053c5eb8e2cc4a988b4fee179ec6b010d531d",
+    "passphraseSaltHex": "101112131415161718191a1b1c1d1e1f"
+  },
+  "derived": {
+    "kFieldHex": "dc53302a15734cbb42a5f34ca34fb9f7168874b3b4bdc83ef84e1b3e5b641ed3",
+    "kIndexHex": "c7fb66947c762b7cb755334ff712b1f2d5dae1dd4a3e412c79c2e3567722ced3",
+    "kCheckHex": "74c72f42a2f37a6303e4eed799bbb6ea57b504c22f819ac1980103ed09c87d98",
+    "kRecHex": "5120e432b52d16e3e466ff6649bddd38392a7e2f8f2891029390bd8165176fa0"
+  },
+  "subkeys": [
+    {
+      "name": "K_field",
+      "keyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "ctx": "field",
+      "id": 1,
+      "outHex": "dc53302a15734cbb42a5f34ca34fb9f7168874b3b4bdc83ef84e1b3e5b641ed3"
+    },
+    {
+      "name": "K_index",
+      "keyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "ctx": "index",
+      "id": 1,
+      "outHex": "c7fb66947c762b7cb755334ff712b1f2d5dae1dd4a3e412c79c2e3567722ced3"
+    },
+    {
+      "name": "K_check",
+      "keyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "ctx": "check",
+      "id": 1,
+      "outHex": "74c72f42a2f37a6303e4eed799bbb6ea57b504c22f819ac1980103ed09c87d98"
+    },
+    {
+      "name": "K_rec",
+      "keyHex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "ctx": "recovery",
+      "id": 1,
+      "outHex": "5120e432b52d16e3e466ff6649bddd38392a7e2f8f2891029390bd8165176fa0"
+    },
+    {
+      "name": "K_prf",
+      "keyHex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "ctx": "prf",
+      "id": 1,
+      "outHex": "8a4dfc74137f5619d7f488a9940437afd48c4e43abbecdae4a36ec9892455606"
+    },
+    {
+      "name": "id 不補零（id=10）",
+      "keyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "ctx": "field",
+      "id": 10,
+      "outHex": "44a90f580242ed4f8b311d3419c7a5ce1fa5ef06566d76c3bcd10b8174a8c71e"
+    }
+  ],
+  "blindKeys": [
+    {
+      "name": "library workHash",
+      "kind": "library",
+      "standardKey": "25528b2ef2f17e8c647befcab185a78c3bdcbf9f6ec5994f11f9243132d69a9a",
+      "key": "ba7ded2bfe0dbd02fda3a9d03fd275b790712cf6c9c41b8cf523e4d403e3a5d18"
+    },
+    {
+      "name": "progress 同一作品（kind 不同則鍵不同）",
+      "kind": "progress",
+      "standardKey": "25528b2ef2f17e8c647befcab185a78c3bdcbf9f6ec5994f11f9243132d69a9a",
+      "key": "b8191138852314ed0bbf118958219cd994e210bf6ec3b6ce69f48d9607b1db6ef"
+    },
+    {
+      "name": "unit unitHash",
+      "kind": "unit",
+      "standardKey": "3aaadf8c37b2e9aed9a63769e4428ed17d077eed8e870154c4d975f7ee443a17",
+      "key": "bb2c9376560ee9958bab7dfc1d9fd680e536414f5b0750f39f026bbd7926d02c1"
+    },
+    {
+      "name": "library local 條目",
+      "kind": "library",
+      "standardKey": "local:6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f",
+      "key": "b28dd53f0f83db9832fc3bd20c716d9efb919da08a63816ba683d5f4e4575b466"
+    },
+    {
+      "name": "history local 條目",
+      "kind": "history",
+      "standardKey": "local:6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f",
+      "key": "bcda092596dd539dd6d2bb86b4db1424accebf7f6374d7557e6c67d4001e44e68"
+    }
+  ],
+  "envelopes": [
+    {
+      "name": "e2ee 字串含 unicode",
+      "mode": "e2ee",
+      "epoch": 3,
+      "kind": "library",
+      "key": "25528b2ef2f17e8c647befcab185a78c3bdcbf9f6ec5994f11f9243132d69a9a",
+      "field": "title",
+      "clock": "0000019a2b3c4d5e-0001-dev1",
+      "plaintext": "\"神藏 ✨ café 😀\"",
+      "nonceHex": "08090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "envelope": "e1.3.CAkKCwwNDg8QERITFBUWFxgZGhscHR4fLPZRbzTVKZ8N08H9ryAiS9EeW4wqfMFuEQG9seTf30eTXATKhuV4"
+    },
+    {
+      "name": "e2ee 數字",
+      "mode": "e2ee",
+      "epoch": 3,
+      "kind": "progress",
+      "key": "25528b2ef2f17e8c647befcab185a78c3bdcbf9f6ec5994f11f9243132d69a9a",
+      "field": "position",
+      "clock": "0000019a2b3c4d5e-0001-dev1",
+      "plaintext": "12345.5",
+      "nonceHex": "0f101112131415161718191a1b1c1d1e1f20212223242526",
+      "envelope": "e1.3.DxAREhMUFRYXGBkaGxwdHh8gISIjJCUmVKJASgg5cPpWe_y6F5cmHJaEsbPF-is"
+    },
+    {
+      "name": "e2ee 物件",
+      "mode": "e2ee",
+      "epoch": 3,
+      "kind": "progress",
+      "key": "25528b2ef2f17e8c647befcab185a78c3bdcbf9f6ec5994f11f9243132d69a9a",
+      "field": "locator",
+      "clock": "0000019a2b3c4d5e-0001-dev1",
+      "plaintext": "{\"chapter\":12,\"offset\":0.25,\"tags\":[\"a\",\"b\"]}",
+      "nonceHex": "161718191a1b1c1d1e1f202122232425262728292a2b2c2d",
+      "envelope": "e1.3.FhcYGRobHB0eHyAhIiMkJSYnKCkqKywt8SFW-63GHyAYnLEW7oQZZUd5dantwFIrvMbURqn2V5chYzRelSHCPQDscZ9tqRaFIvUEDXf08xnjk0nkbA"
+    },
+    {
+      "name": "e2ee null",
+      "mode": "e2ee",
+      "epoch": 3,
+      "kind": "library",
+      "key": "25528b2ef2f17e8c647befcab185a78c3bdcbf9f6ec5994f11f9243132d69a9a",
+      "field": "note",
+      "clock": "0000019a2b3c4d5e-0001-dev1",
+      "plaintext": "null",
+      "nonceHex": "1d1e1f202122232425262728292a2b2c2d2e2f3031323334",
+      "envelope": "e1.3.HR4fICEiIyQlJicoKSorLC0uLzAxMjM0FSNHg7na_P7XPwLa1CNLWqQmqM8"
+    },
+    {
+      "name": "e2ee 布林",
+      "mode": "e2ee",
+      "epoch": 3,
+      "kind": "library",
+      "key": "25528b2ef2f17e8c647befcab185a78c3bdcbf9f6ec5994f11f9243132d69a9a",
+      "field": "favorite",
+      "clock": "0000019a2b3c4d5e-0001-dev1",
+      "plaintext": "true",
+      "nonceHex": "2425262728292a2b2c2d2e2f303132333435363738393a3b",
+      "envelope": "e1.3.JCUmJygpKissLS4vMDEyMzQ1Njc4OTo78E_fFgW3B8F-TKb9hE2Fpi_sN18"
+    },
+    {
+      "name": "e2ee unit 鍵",
+      "mode": "e2ee",
+      "epoch": 3,
+      "kind": "unit",
+      "key": "3aaadf8c37b2e9aed9a63769e4428ed17d077eed8e870154c4d975f7ee443a17",
+      "field": "read",
+      "clock": "0000019a2b3c4d5e-0001-dev1",
+      "plaintext": "false",
+      "nonceHex": "2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142",
+      "envelope": "e1.3.KywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCrMzj3YMIWpQqV7q0iufDMT2R_OmX"
+    },
+    {
+      "name": "e2ee local 鍵",
+      "mode": "e2ee",
+      "epoch": 3,
+      "kind": "library",
+      "key": "local:6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f",
+      "field": "title",
+      "clock": "0000019a2b3c4d5e-0001-dev1",
+      "plaintext": "\"本機書\"",
+      "nonceHex": "32333435363738393a3b3c3d3e3f40414243444546474849",
+      "envelope": "e1.3.MjM0NTY3ODk6Ozw9Pj9AQUJDREVGR0hJbzsE-zBbU1UzgVulTufnb-10P3oBhcxBgLew"
+    },
+    {
+      "name": "blinded library 字串",
+      "mode": "e2ee_blinded",
+      "epoch": 3,
+      "kind": "library",
+      "key": "ba7ded2bfe0dbd02fda3a9d03fd275b790712cf6c9c41b8cf523e4d403e3a5d18",
+      "field": "title",
+      "clock": "0000019a2b3c4d5e-0001-dev1",
+      "plaintext": "\"神藏 ✨ café 😀\"",
+      "nonceHex": "393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f50",
+      "envelope": "e1.3.OTo7PD0-P0BBQkNERUZHSElKS0xNTk9QvhzDHJM7awRq58fHtmE1Ta6Ky_ubNQgmqapyYhrIpBPj6bKQVd3t"
+    },
+    {
+      "name": "blinded unit 布林",
+      "mode": "e2ee_blinded",
+      "epoch": 3,
+      "kind": "unit",
+      "key": "bb2c9376560ee9958bab7dfc1d9fd680e536414f5b0750f39f026bbd7926d02c1",
+      "field": "read",
+      "clock": "0000019a2b3c4d5e-0001-dev1",
+      "plaintext": "true",
+      "nonceHex": "404142434445464748494a4b4c4d4e4f5051525354555657",
+      "envelope": "e1.3.QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZX8aaTF1aJBEDrAI8G2FsjHuWUiWY"
+    },
+    {
+      "name": "blinded local 物件",
+      "mode": "e2ee_blinded",
+      "epoch": 3,
+      "kind": "library",
+      "key": "b28dd53f0f83db9832fc3bd20c716d9efb919da08a63816ba683d5f4e4575b466",
+      "field": "meta",
+      "clock": "0000019a2b3c4d5e-0001-dev1",
+      "plaintext": "{\"k\":null}",
+      "nonceHex": "4748494a4b4c4d4e4f505152535455565758595a5b5c5d5e",
+      "envelope": "e1.3.R0hJSktMTU5PUFFSU1RVVldYWVpbXF1eLRHcTr2X8sf4TevOah-GOXNYnxWTANn2dic"
+    },
+    {
+      "name": "blinded ident（work 描述）",
+      "mode": "e2ee_blinded",
+      "epoch": 3,
+      "kind": "library",
+      "key": "ba7ded2bfe0dbd02fda3a9d03fd275b790712cf6c9c41b8cf523e4d403e3a5d18",
+      "field": "ident",
+      "clock": "0000019a2b3c4d5e-0001-dev1",
+      "plaintext": "{\"v\":1,\"key\":\"25528b2ef2f17e8c647befcab185a78c3bdcbf9f6ec5994f11f9243132d69a9a\",\"work\":{\"keyVersion\":1,\"packageId\":\"zh.wenku8\",\"sourceId\":\"zh.wenku8\",\"remoteId\":\"1973\"},\"unitRemoteId\":null}",
+      "nonceHex": "4e4f505152535455565758595a5b5c5d5e5f606162636465",
+      "envelope": "e1.3.Tk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlS8-aERYD2Vp9jx5bMVOgZDpGC1ITKZ-LROT-mZ8E3wrjIf8vh-Uq_Tlj0KTI-QPQ6cJMQxlHfHRV3cT65Rfcuo-r9nFGylBwRpsLkXDnHAe41462dwy5SzNPLgFypCkq4fGv4eFbaDW8GlnNOo99gDDIskSkNTMbiqYe5TX4YNSARo8-vMrnc7qDk-kRFRp_ICexMFHKeXr2koKeymTbhSKJia_8H0WeFaTCTrHPtQwwx7ovLBOnHFvxyYwO3rMgx9xV7QFykcmX7ZsE9w"
+    },
+    {
+      "name": "blinded ident（unit）",
+      "mode": "e2ee_blinded",
+      "epoch": 3,
+      "kind": "unit",
+      "key": "bb2c9376560ee9958bab7dfc1d9fd680e536414f5b0750f39f026bbd7926d02c1",
+      "field": "ident",
+      "clock": "0000019a2b3c4d5e-0001-dev1",
+      "plaintext": "{\"v\":1,\"key\":\"3aaadf8c37b2e9aed9a63769e4428ed17d077eed8e870154c4d975f7ee443a17\",\"work\":null,\"unitRemoteId\":\"1973/12345\"}",
+      "nonceHex": "55565758595a5b5c5d5e5f606162636465666768696a6b6c",
+      "envelope": "e1.3.VVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsK7CVlkWorelOX8sdmnoFYDdEbOFJM531HxCv5ERRlJLxk4bF8v2hLMygTlToZpmCV4yLNj_m6gSVx-B47rJdTPKutmjLf_fRvDhRETZErmfOyEwojFWSOMNxSBe8Tcx7iG0kbD9hoLUjoIfVd1wjYlipvLgiuyrMAfjAKlk5bR7ELUi8_tfcYw"
+    }
+  ],
+  "check": {
+    "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+    "epoch": 3,
+    "check": "o7f-8EMuLo6-i35SNeHdzw"
+  },
+  "wraps": [
+    {
+      "name": "recovery",
+      "type": "recovery",
+      "id": "UFFSU1RVVlc",
+      "epoch": 3,
+      "wrapKeyHex": "5120e432b52d16e3e466ff6649bddd38392a7e2f8f2891029390bd8165176fa0",
+      "nonce": "jY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOk",
+      "ct": "M3_fJiDUzuFYl_pvjDn2VBtrlWqbGDpRNo2oEnqRDuTUxI_yDcpHRisM8VbjKV0C"
+    },
+    {
+      "name": "passphrase（NFD 輸入）",
+      "type": "passphrase",
+      "id": "WFlaW1xdXl8",
+      "epoch": 3,
+      "wrapKeyHex": "31129ca7260207b00014ccaf9b46868c2b1218f274424b56748d6385fea9779a",
+      "nonce": "lJWWl5iZmpucnZ6foKGio6Slpqeoqaqr",
+      "ct": "GbzRAiHC0jGNZB-Nn_FmLWC1YhjWTLviaHv_OAsZK2o-Tqyw2iAu8Fktm2Nq0Vua",
+      "kdf": {
+        "alg": "argon2id13",
+        "t": 2,
+        "m": 65536,
+        "p": 1,
+        "salt": "EBESExQVFhcYGRobHB0eHw"
+      },
+      "passphrase": "café 密語"
+    },
+    {
+      "name": "prf",
+      "type": "prf",
+      "id": "wMHCw8TFxsfIycrLzM3Oz9DR0tM",
+      "epoch": 3,
+      "wrapKeyHex": "8a4dfc74137f5619d7f488a9940437afd48c4e43abbecdae4a36ec9892455606",
+      "nonce": "m5ydnp-goaKjpKWmp6ipqqusra6vsLGy",
+      "ct": "_wBxdO2Qdb2LwqpF5wnJ9GA_Na0aRuBDptfdKKDcJ0uBu8-VJ8Lzxcaz-sqkgeYg"
+    }
+  ],
+  "recovery": {
+    "display": "40GJ4-8S44M-K2EA1-958NJ-RB9E5-WR32C-HK6GT-KCDSR-74X3P-F1X7R-ZG1EG",
+    "parse": [
+      {
+        "name": "標準顯示字串",
+        "input": "40GJ4-8S44M-K2EA1-958NJ-RB9E5-WR32C-HK6GT-KCDSR-74X3P-F1X7R-ZG1EG",
+        "valid": true
+      },
+      {
+        "name": "小寫且無連字號",
+        "input": "40gj48s44mk2ea1958njrb9e5wr32chk6gtkcdsr74x3pf1x7rzg1eg",
+        "valid": true
+      },
+      {
+        "name": "空白分隔",
+        "input": "40GJ48S44M K2EA1958NJRB9E5WR32CHK6GTKCDSR74X3PF1X7RZG1EG",
+        "valid": true
+      },
+      {
+        "name": "O/I/L 替換（0→O、1→l）",
+        "input": "4OGJ4-8S44M-K2EAl-958NJ-RB9E5-WR32C-HK6GT-KCDSR-74X3P-FlX7R-ZGlEG",
+        "valid": true
+      },
+      {
+        "name": "檢查碼不符（首字元被改）",
+        "input": "50GJ4-8S44M-K2EA1-958NJ-RB9E5-WR32C-HK6GT-KCDSR-74X3P-F1X7R-ZG1EG",
+        "valid": false
+      },
+      {
+        "name": "長度不足",
+        "input": "40GJ48S44MK2EA1958NJRB9E5WR32CHK6GTKCDSR74X3PF1X7RZG1E",
+        "valid": false
+      },
+      {
+        "name": "長度過長",
+        "input": "40GJ48S44MK2EA1958NJRB9E5WR32CHK6GTKCDSR74X3PF1X7RZG1EG0",
+        "valid": false
+      },
+      {
+        "name": "補位非零",
+        "input": "40GJ48S44MK2EA1958NJRB9E5WR32CHK6GTKCDSR74X3PF1X7RZG1EH",
+        "valid": false
+      },
+      {
+        "name": "含非法字元 U",
+        "input": "U0GJ48S44MK2EA1958NJRB9E5WR32CHK6GTKCDSR74X3PF1X7RZG1EG",
+        "valid": false
+      }
+    ]
+  },
+  "prf": {
+    "userHandleHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+    "saltHex": "e5475bfce271cfc0b486b83faa11fb4d364735685a3995dbcb04901d7623fec2",
+    "prfOutputHex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "kPrfHex": "8a4dfc74137f5619d7f488a9940437afd48c4e43abbecdae4a36ec9892455606",
+    "credentialId": "wMHCw8TFxsfIycrLzM3Oz9DR0tM",
+    "sealedPrf": "c2hF1U6H3gnWuxFKpwQsUKSgFb2ZAdGgAm9ZVlM6FRkghDCQEApHxv71i1n5E9sHmLRjw2jjqkXBoG2jlZFdxEBaSJTjNeC2E-yHzwhJmjSDacPuaCAmmnA69gyvPKuaXhQHurRDTt6sC5rJNqRxR3NsD9XAimtmWDMZAfSS3UFo1w"
+  },
+  "sas": {
+    "npk": "ST6C_HRGSlkmiBdiPSBTxeuOLMSpiLT-4XnsawENUx0",
+    "sas": "888225"
+  },
+  "handoff": {
+    "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+    "epoch": 3,
+    "npk": "ST6C_HRGSlkmiBdiPSBTxeuOLMSpiLT-4XnsawENUx0",
+    "sealed": "PnPOFignoy_5I3j89PNkZNjPCoETY4aQp3Xytpmr1m6rzokEhl9eakDgGfak11JU0T4vhOFsDVBdurmgbdu77wnKtzwQhrFGJsNIl9skHrVHe-aZUhsxqIdXMngUSRFuJszGl8I9lQqqHJxuydvuVdTLLj6_iXwTCqQAeuH7Cq6apGlT78alHyO1ZmzDpz7EEQ"
+  },
+  "negative": {
+    "openFieldFail": [
+      {
+        "name": "欄位名稱不符",
+        "epoch": 3,
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "kind": "library",
+        "key": "25528b2ef2f17e8c647befcab185a78c3bdcbf9f6ec5994f11f9243132d69a9a",
+        "field": "author",
+        "clock": "0000019a2b3c4d5e-0001-dev1",
+        "envelope": "e1.3.CAkKCwwNDg8QERITFBUWFxgZGhscHR4fLPZRbzTVKZ8N08H9ryAiS9EeW4wqfMFuEQG9seTf30eTXATKhuV4"
+      },
+      {
+        "name": "clock 不符",
+        "epoch": 3,
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "kind": "library",
+        "key": "25528b2ef2f17e8c647befcab185a78c3bdcbf9f6ec5994f11f9243132d69a9a",
+        "field": "title",
+        "clock": "0000019a2b3c4d5f-0001-dev1",
+        "envelope": "e1.3.CAkKCwwNDg8QERITFBUWFxgZGhscHR4fLPZRbzTVKZ8N08H9ryAiS9EeW4wqfMFuEQG9seTf30eTXATKhuV4"
+      },
+      {
+        "name": "key 不符",
+        "epoch": 3,
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "kind": "library",
+        "key": "3aaadf8c37b2e9aed9a63769e4428ed17d077eed8e870154c4d975f7ee443a17",
+        "field": "title",
+        "clock": "0000019a2b3c4d5e-0001-dev1",
+        "envelope": "e1.3.CAkKCwwNDg8QERITFBUWFxgZGhscHR4fLPZRbzTVKZ8N08H9ryAiS9EeW4wqfMFuEQG9seTf30eTXATKhuV4"
+      },
+      {
+        "name": "userId 不符",
+        "epoch": 3,
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40517",
+        "kind": "library",
+        "key": "25528b2ef2f17e8c647befcab185a78c3bdcbf9f6ec5994f11f9243132d69a9a",
+        "field": "title",
+        "clock": "0000019a2b3c4d5e-0001-dev1",
+        "envelope": "e1.3.CAkKCwwNDg8QERITFBUWFxgZGhscHR4fLPZRbzTVKZ8N08H9ryAiS9EeW4wqfMFuEQG9seTf30eTXATKhuV4"
+      },
+      {
+        "name": "kind 不符",
+        "epoch": 3,
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "kind": "progress",
+        "key": "25528b2ef2f17e8c647befcab185a78c3bdcbf9f6ec5994f11f9243132d69a9a",
+        "field": "title",
+        "clock": "0000019a2b3c4d5e-0001-dev1",
+        "envelope": "e1.3.CAkKCwwNDg8QERITFBUWFxgZGhscHR4fLPZRbzTVKZ8N08H9ryAiS9EeW4wqfMFuEQG9seTf30eTXATKhuV4"
+      },
+      {
+        "name": "epoch 不符",
+        "epoch": 4,
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "kind": "library",
+        "key": "25528b2ef2f17e8c647befcab185a78c3bdcbf9f6ec5994f11f9243132d69a9a",
+        "field": "title",
+        "clock": "0000019a2b3c4d5e-0001-dev1",
+        "envelope": "e1.3.CAkKCwwNDg8QERITFBUWFxgZGhscHR4fLPZRbzTVKZ8N08H9ryAiS9EeW4wqfMFuEQG9seTf30eTXATKhuV4"
+      },
+      {
+        "name": "密文被竄改",
+        "epoch": 3,
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "kind": "library",
+        "key": "25528b2ef2f17e8c647befcab185a78c3bdcbf9f6ec5994f11f9243132d69a9a",
+        "field": "title",
+        "clock": "0000019a2b3c4d5e-0001-dev1",
+        "envelope": "e1.3.CAkKCwwNDg8QERITFBUWFxgZGhscHR4fLPZRbzTVKZ8N08H9ryAiS9EeW4wqfMFuEQG9seTf30eTXATKhuVA"
+      }
+    ],
+    "malformedEnvelopes": [
+      "",
+      "e1.3.",
+      "e2.3.CAkKCwwNDg8QERITFBUWFxgZGhscHR4fLPZRbzTVKZ8N08H9ryAiS9EeW4wqfMFuEQG9seTf30eTXATKhuV4",
+      "e1.0.CAkKCwwNDg8QERITFBUWFxgZGhscHR4fLPZRbzTVKZ8N08H9ryAiS9EeW4wqfMFuEQG9seTf30eTXATKhuV4",
+      "e1.03.CAkKCwwNDg8QERITFBUWFxgZGhscHR4fLPZRbzTVKZ8N08H9ryAiS9EeW4wqfMFuEQG9seTf30eTXATKhuV4",
+      "e1.3CAkKCwwNDg8QERITFBUWFxgZGhscHR4fLPZRbzTVKZ8N08H9ryAiS9EeW4wqfMFuEQG9seTf30eTXATKhuV4",
+      "e1.3.CAkKCwwNDg8QERITFBUWFxgZGhscHR4fLPZRbzTVKZ8N08H9ryAiS9EeW4wqfMFuEQG9seTf30eTXATKhuV4=",
+      "e1.3.CAkKCwwNDg8QERITFBUWFxgZGhscHR4fLPZRbzTVKZ8N08H9ryAiS9EeW4wqfMFuEQG9seTf30eTXATKhuV4\n",
+      "e1.3.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "e1.3.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "e1.3.AAAA+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "e1.99999999999.CAkKCwwNDg8QERITFBUWFxgZGhscHR4fLPZRbzTVKZ8N08H9ryAiS9EeW4wqfMFuEQG9seTf30eTXATKhuV4"
+    ],
+    "unwrapFail": [
+      {
+        "name": "userId 不符",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40517",
+        "epoch": 3,
+        "type": "recovery",
+        "id": "UFFSU1RVVlc",
+        "nonce": "jY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOk",
+        "ct": "M3_fJiDUzuFYl_pvjDn2VBtrlWqbGDpRNo2oEnqRDuTUxI_yDcpHRisM8VbjKV0C"
+      },
+      {
+        "name": "epoch 不符",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "epoch": 4,
+        "type": "recovery",
+        "id": "UFFSU1RVVlc",
+        "nonce": "jY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOk",
+        "ct": "M3_fJiDUzuFYl_pvjDn2VBtrlWqbGDpRNo2oEnqRDuTUxI_yDcpHRisM8VbjKV0C"
+      },
+      {
+        "name": "type 不符",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "epoch": 3,
+        "type": "passphrase",
+        "id": "UFFSU1RVVlc",
+        "nonce": "jY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOk",
+        "ct": "M3_fJiDUzuFYl_pvjDn2VBtrlWqbGDpRNo2oEnqRDuTUxI_yDcpHRisM8VbjKV0C"
+      },
+      {
+        "name": "id 不符",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "epoch": 3,
+        "type": "recovery",
+        "id": "WFlaW1xdXl8",
+        "nonce": "jY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOk",
+        "ct": "M3_fJiDUzuFYl_pvjDn2VBtrlWqbGDpRNo2oEnqRDuTUxI_yDcpHRisM8VbjKV0C"
+      },
+      {
+        "name": "密文被竄改",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "epoch": 3,
+        "type": "recovery",
+        "id": "UFFSU1RVVlc",
+        "nonce": "jY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOk",
+        "ct": "M3_fJiDUzuFYl_pvjDn2VBtrlWqbGDpRNo2oEnqRDuTUxI_yDcpHRisM8VbjKVAC"
+      }
+    ],
+    "notes": "sealedPrf 與 handoff 以錯誤的收件者私鑰解開時必須失敗（測試端自行以 newDeviceSecretKey 解 sealedPrf 驗證）"
+  }
+}

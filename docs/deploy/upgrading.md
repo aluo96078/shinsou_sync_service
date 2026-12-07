@@ -54,6 +54,27 @@ docker compose run --rm server migrate
 
 所以升級前的那一份備份一定要留著，直到確認新版運作正常。
 
+**若不還原備份、而是用 goose 把遷移降版**（不建議），請注意 `00012_device_sessions.sql`：舊版程式不認得 `devices.session_id`，也不檢查 access token 的 `sid`。降版後，已被重新登入取代、或已撤銷的 session 所簽發的 access token 只要還沒過期（預設 15 分鐘）就會重新有效。因此降版程序必須**輪替 access token 簽章金鑰**：`00012` 的 down 會刪除 `instance_settings` 裡儲存的簽章金鑰（舊版下次啟動時重新產生），使降版前簽發的所有 access token 立即失效，客戶端用 refresh token 換新；若你改用其他方式降版，請自行刪除該金鑰，或等所有 access token 過期（`SHINSOU_ACCESS_TOKEN_TTL`）後再讓舊版對外服務。
+
+## 發布順序：新版 App 先，伺服器後
+
+這一版伺服器改了完整拉取的協定（`sync/changes?since=0` 之後要帶游標 `pull`，最後一頁回 `pullCheckpoint`，並且要追趕，詳見 [sync-semantics.md](../spec/sync-semantics.md) §8），**不提供舊版 App 的相容模式**。已經發布的舊版 App 不認得 `pullCursor`／`pullCheckpoint`：它每一頁都用上一頁的 `nextSince` 繼續拉，而完整拉取的最後一頁現在把 `nextSince` 設成 `startSeq`，遇到墓碑清理後的 floor 時，舊版 App 會一再收到 `410` 並重新完整拉取，**卡在完整重同步**，無法完成同步。
+
+所以請照這個順序：
+
+1. **先發布新版 App**（認得游標、checkpoint 與追趕的版本），等使用者更新到足夠的比例；
+2. **再升級伺服器**。新版 App 預期對舊伺服器仍可運作（舊伺服器不回游標時，App 應照一般增量拉取；此行為由 App 端負責）。
+
+如果必須先升級伺服器：舊版 App 的使用者在更新 App 之前無法完成完整拉取（已同步完成、只做增量的裝置不受影響，直到下一次需要完整拉取，例如 `410` 之後、換新裝置、重新登入）；更新 App 後即恢復。伺服器端沒有設定可以關閉這個行為。
+
+另外，`SHINSOU_TOMBSTONE_RETENTION` 現在有 48 小時的下限（見 README），低於下限伺服器拒絕啟動，升級前請先檢查設定。
+
+## 升級後網頁需要重新登入一次（網頁工作階段）
+
+網頁登入狀態改成伺服器端的**網頁工作階段**（不輪替的 `__Host-shinsou_session` cookie，見 [web.md](../spec/web.md) §1）。`00015_web_sessions.sql` 建立 `web_sessions` 資料表，並刪除舊的網頁 refresh token。**升級前就已登入的網頁**，升級後第一次載入頁面時 `/web/refresh` 只看到舊的 `shinsou_refresh` cookie，回 `401 session_expired` 並清除它，頁面顯示登入畫面，使用者要重新登入一次。**裝置不會被撤銷**：同一個瀏覽器重新登入時沿用原本的裝置與 `syncDeviceId`。migration 會刪除所有屬於網頁裝置（`platform = 'web'`）的 refresh token，包含 `00014` 之前建立、沒有 `channel` 的列，這些舊的瀏覽器憑證不能再用原生的 `/auth/refresh` 換發；App 的 refresh token 不受影響。從此原生端點不接受 `device.platform = web`（`422`）。原生 App 完全不受影響。不需要任何手動步驟。
+
+新增設定 `SHINSOU_WEB_SESSION_IDLE`（預設 `168h`）與 `SHINSOU_WEB_SESSION_MAX`（預設 `720h`），規則見 README；網頁不再受 `SHINSOU_REFRESH_TOKEN_TTL` 與 `SHINSOU_REFRESH_GRACE` 影響。若以 HTTPS 反向代理對外服務，請確認 `SHINSOU_PUBLIC_URL` 是 `https://`，cookie 才會使用 `__Host-` 名稱。
+
 ## 看目前是哪個版本
 
 ```bash

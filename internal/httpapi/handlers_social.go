@@ -1,10 +1,12 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/aluo96078/shinsou_sync_service/internal/apierr"
 	"github.com/aluo96078/shinsou_sync_service/internal/auth"
@@ -195,4 +197,26 @@ func (s *Server) handleDeleteShare(w http.ResponseWriter, r *http.Request, p *au
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleAcceptShare accepts a share. addedToLibrary tells whether the server wrote the library
+// record: false for an end-to-end encrypted account, whose app adds the work itself.
+func (s *Server) handleAcceptShare(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	id, err := pathUUID(r, "shareId", "share")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	share, added, err := s.social.Accept(r.Context(), p.UserID, id, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := s.auth.LockCaller(ctx, tx, p, false)
+		return err
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		*social.Share
+		AddedToLibrary bool `json:"addedToLibrary"`
+	}{share, added})
 }

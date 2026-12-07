@@ -194,20 +194,65 @@ describe('refreshSession', () => {
     expect(refreshes).toBe(1)
   })
 
-  it('runs inside the shinsou-refresh Web Lock and reads the CSRF cookie only once the lock is held', async () => {
+  it('does not take the cross-tab lock, and reads the csrf cookie at send time (either name)', async () => {
     const calls = mockFetch(() => jsonResponse(200, { accessToken: 'tok', accessTokenExpiresAt: Date.now() + 600_000 }))
-    const names: string[] = []
-    const lockRequest = vi.fn(async (name: string, cb: () => Promise<unknown>) => {
-      names.push(name)
-      // Another tab rotates the cookie while we wait for the lock.
-      setCookie('csrf-rotated')
-      return cb()
-    })
+    const lockRequest = vi.fn(async (_n: string, cb: () => Promise<unknown>) => cb())
     vi.stubGlobal('navigator', { ...navigator, locks: { request: lockRequest } })
     const m = await load()
     expect(await m.refreshSession()).toBe('ok')
-    expect(names).toEqual(['shinsou-refresh'])
-    expect(headerOf(calls[0]!.init, 'X-CSRF-Token')).toBe('csrf-rotated')
+    expect(lockRequest).not.toHaveBeenCalled()
+    expect(headerOf(calls[0]!.init, 'X-CSRF-Token')).toBeTruthy()
+    // over https only the prefixed cookie is read (a plain one can be planted from a parent domain), over
+    // http only the plain one (jsdom refuses to store a __Host- cookie on an http page, so the cookie
+    // string is stubbed)
+    const real = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie')!
+    Object.defineProperty(document, 'cookie', { configurable: true, get: () => 'shinsou_csrf=plain; __Host-shinsou_csrf=prefixed' })
+    try {
+      vi.stubGlobal('location', { protocol: 'https:' })
+      const m2 = await load()
+      await m2.refreshSession()
+      expect(headerOf(calls[1]!.init, 'X-CSRF-Token')).toBe('prefixed')
+      Object.defineProperty(document, 'cookie', { configurable: true, get: () => 'shinsou_csrf=planted' })
+      const m3 = await load()
+      expect(await m3.refreshSession()).toBe('denied') // https: the plain cookie does not count
+      expect(calls).toHaveLength(2)
+      vi.stubGlobal('location', { protocol: 'http:' })
+      Object.defineProperty(document, 'cookie', { configurable: true, get: () => '__Host-shinsou_csrf=x; shinsou_csrf=plain' })
+      const m4 = await load()
+      await m4.refreshSession()
+      expect(headerOf(calls[2]!.init, 'X-CSRF-Token')).toBe('plain')
+    } finally {
+      delete (document as unknown as { cookie?: string }).cookie
+      Object.defineProperty(Document.prototype, 'cookie', real)
+    }
+  })
+
+  it('refreshes from several tabs at once: nothing is serialised', async () => {
+    let active = 0
+    let maxActive = 0
+    const calls = mockFetch(async () => {
+      active++
+      maxActive = Math.max(maxActive, active)
+      await new Promise((r) => setTimeout(r, 20))
+      active--
+      return jsonResponse(200, { accessToken: 'tok', accessTokenExpiresAt: Date.now() + 600_000 })
+    })
+    // two module instances stand for two tabs (each has its own in-tab share of one request)
+    const a = await load()
+    const b = await load()
+    const results = await Promise.all([a.refreshSession(), b.refreshSession()])
+    expect(results).toEqual(['ok', 'ok'])
+    expect(calls).toHaveLength(2)
+    expect(maxActive).toBe(2) // both requests were in flight together
+  })
+
+  it('401 session_expired makes the login page say so', async () => {
+    mockFetch(() => apiError(401, 'session_expired'))
+    const m = await load()
+    expect(await m.refreshSession()).toBe('denied')
+    expect(m.session.sessionExpired).toBe(true)
+    m.setTokens({ accessToken: 'new', accessTokenExpiresAt: Date.now() + 600_000 })
+    expect(m.session.sessionExpired).toBe(false) // a new sign-in clears it
   })
 
   it('works without the Web Locks API', async () => {

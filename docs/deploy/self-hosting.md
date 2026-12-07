@@ -132,9 +132,17 @@ docker compose exec server shinsou-server admin reset-setup-code
 | `SHINSOU_SHARING` | `enabled` | 帳號之間分享作品 |
 | `SHINSOU_REVIEWS` | `enabled` | 作品評論 |
 | `SHINSOU_VISITOR_BROWSING` | `disabled` | 未登入者能否瀏覽作品頁與評論 |
+| `SHINSOU_PASSKEYS` | `enabled` | Passkey（WebAuthn）登入，見 `docs/spec/passkey.md`；需要 `SHINSOU_PUBLIC_URL`（https，或 localhost 的 http） |
+| `SHINSOU_PASSWORDLESS` | `enabled` | 是否允許只用 Passkey 註冊與移除密碼 |
+| `SHINSOU_E2EE` | `optional` | 端對端加密政策，見 `docs/spec/e2ee.md`：`disabled`（不能新啟用；已加密的帳號照常同步，也可以轉回明文）、`optional`、`required`（尚未啟用加密的帳號不能同步，`sync/*` 回 `409 e2ee_setup_required`，App 會進入設定精靈）。**改成 `required` 前請先通知使用者**：每個「待設定」的帳號都要由自己的裝置完成設定。切換模式採暫存後一次提交：裝置先把轉換後的資料上傳到暫存區，伺服器確認齊全後才原子地取代舊資料，中途失敗或中止時舊資料完全不變 |
+| `SHINSOU_E2EE_BLINDING` | `user` | 盲化（記錄鍵也加密，伺服器看不到使用者收藏了哪些作品）：`user`（使用者選擇）、`required`、`disabled`。盲化帳號沒有伺服器端書庫，分享與評論要先「揭露」作品 |
+| `SHINSOU_E2EE_SOCIAL` | `disclose` | 只影響盲化帳號：`disclose` 允許主動揭露作品後分享或評論，`disabled` 則其分享與評論的寫入一律回 `403 e2ee_social_disabled`。標準 E2EE 帳號不受影響 |
+| `SHINSOU_E2EE_STAGING_MAX_BYTES` | `1073741824` | 單一次加密模式轉換的暫存容量上限（位元組，預設 1 GiB）。暫存區閒置 24 小時、最長 72 小時後過期，結果保留 30 天 |
+| `SHINSOU_WEB_SESSION_IDLE` / `SHINSOU_WEB_SESSION_MAX` | `168h` / `720h` | 網頁登入狀態的閒置上限與絕對上限（見 `docs/spec/web.md` §1）。閒置上限至少 `max(1h, 2 × SHINSOU_ACCESS_TOKEN_TTL)`，絕對上限不得小於閒置上限、不得超過 `9600h`，違反伺服器拒絕啟動。cookie 在 HTTPS（`SHINSOU_PUBLIC_URL` 為 `https://`）時使用 `__Host-` 名稱 |
+| `SHINSOU_ANDROID_APP_FINGERPRINTS` | 空 | Android App 簽章憑證的 SHA-256 指紋（逗號分隔，`AA:BB:…`）。有值時提供 `/.well-known/assetlinks.json` 並信任原生 Android Passkey |
 | `SHINSOU_SMTP_*` | 空 | 寄信設定；`SHINSOU_SMTP_HOST` 留空就是不寄信 |
 
-名稱、註冊方式、信箱驗證、分享、評論與訪客瀏覽，管理員都能在後台即時覆寫；`.env` 的值是預設值。修改 `.env` 後執行 `docker compose up -d` 套用。
+名稱、註冊方式、信箱驗證、分享、評論、訪客瀏覽與三個 E2EE 設定，管理員都能在後台即時覆寫；`.env` 的值是預設值。把 `e2ee` 改成 `required` 時，`PATCH /api/v1/admin/settings` 會先回 `409 confirmation_required`（附尚未加密的帳號數），要在請求加上 `"confirm": true` 才會生效，並寫入稽核紀錄 `settings.e2ee_required`。把 `passkeys` 改成 `disabled` 時，若有只用 Passkey 的帳號會回 `409 passkey_only_users_exist`，確認後加上 `"force": true`。修改 `.env` 後執行 `docker compose up -d` 套用。
 
 完整的環境變數清單在專案根目錄的 [README](../../README.md#環境變數)。沒有列在 `docker-compose.yml` 裡的變數，要自己加到 `server` 服務的 `environment` 區塊才會生效。
 

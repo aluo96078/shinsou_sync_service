@@ -1,13 +1,17 @@
-import { json, noContent, request } from './client'
+import { blob, json, noContent } from './client'
 import { readCsrfCookie } from '@/lib/cookies'
+import { LOCKED_REQUEST_TIMEOUT_MS } from './timeouts'
 import type {
   AdminOverview,
   AdminSettings,
   AdminUser,
   AdminUserPatch,
+  AppAuthCompleteRequest,
+  AppAuthCompleteResponse,
   AuditEntry,
   Category,
   Device,
+  E2eeState,
   Instance,
   InstanceSettingsPatch,
   HelpfulVote,
@@ -16,6 +20,9 @@ import type {
   LibraryPage,
   ModReportPage,
   Paged,
+  Passkey,
+  PasskeyOptions,
+  RecoveryLink,
   ReceiveFrom,
   Reply,
   ReplyPage,
@@ -37,6 +44,7 @@ import type {
   WebLoginRequest,
   WebRegisterRequest,
   WebSession,
+  AcceptedShare,
   WorkPage,
 } from './types'
 
@@ -48,15 +56,17 @@ export const getInstance = () =>
   json<Instance>('GET', '/.well-known/shinsou', { auth: false })
 
 export const webLogin = (body: WebLoginRequest) =>
-  json<WebSession>('POST', `${V1}/web/login`, { body, auth: false })
+  json<WebSession>('POST', `${V1}/web/login`, { body, auth: false, timeoutMs: LOCKED_REQUEST_TIMEOUT_MS })
 
 export const webRegister = (body: WebRegisterRequest) =>
-  json<WebSession>('POST', `${V1}/web/register`, { body, auth: false })
+  json<WebSession>('POST', `${V1}/web/register`, { body, auth: false, timeoutMs: LOCKED_REQUEST_TIMEOUT_MS })
 
-export const webLogout = () => {
+export const webLogout = (sessionId: string) => {
   const csrf = readCsrfCookie()
   return noContent('POST', `${V1}/web/logout`, {
     auth: false,
+    timeoutMs: LOCKED_REQUEST_TIMEOUT_MS,
+    body: { sessionId },
     headers: csrf ? { 'X-CSRF-Token': csrf } : {},
   })
 }
@@ -75,7 +85,7 @@ export const resendVerification = () => noContent('POST', `${V1}/me/email/verifi
 
 export const getUsage = () => json<Usage>('GET', `${V1}/me/usage`)
 
-export const exportAccount = () => request('GET', `${V1}/me/export`)
+export const exportAccount = () => blob('GET', `${V1}/me/export`)
 
 export const deleteAccount = (currentPassword: string) =>
   noContent('POST', `${V1}/me/delete`, { body: { currentPassword } })
@@ -159,7 +169,7 @@ export const getShareSummary = () => json<{ pending: number }>('GET', `${V1}/sha
 
 const sharePath = (id: string) => `${V1}/shares/${encodeURIComponent(id)}`
 
-export const acceptShare = (id: string) => json<Share>('POST', `${sharePath(id)}/accept`)
+export const acceptShare = (id: string) => json<AcceptedShare>('POST', `${sharePath(id)}/accept`)
 export const dismissShare = (id: string) => json<Share>('POST', `${sharePath(id)}/dismiss`)
 export const deleteShare = (id: string) => noContent('DELETE', sharePath(id))
 
@@ -242,6 +252,8 @@ export const modUnsuspendUser = (id: string) =>
 
 export const adminOverview = () => json<AdminOverview>('GET', `${V1}/admin/overview`)
 
+export const adminAcceptRpId = () => noContent('POST', `${V1}/admin/passkeys/rp-id/accept`)
+
 export const adminListUsers = (query: { q?: string; offset?: number; limit?: number }) =>
   json<Paged<AdminUser>>('GET', `${V1}/admin/users`, { query: { ...query } })
 
@@ -272,3 +284,86 @@ export const adminUpdateSettings = (patch: InstanceSettingsPatch) =>
 
 export const adminListAudit = (query: { offset?: number; limit?: number }) =>
   json<Paged<AuditEntry>>('GET', `${V1}/admin/audit`, { query: { ...query } })
+
+export const adminRecoveryLink = (userId: string) =>
+  json<RecoveryLink>('POST', `${V1}/admin/users/${encodeURIComponent(userId)}/recovery-link`)
+
+// --- passkeys, passwords, reauth ---------------------------------------------------------------
+
+export const listPasskeys = () => json<{ passkeys: Passkey[] }>('GET', `${V1}/me/passkeys`)
+
+export const renamePasskey = (id: string, name: string) =>
+  json<Passkey>('PATCH', `${V1}/me/passkeys/${encodeURIComponent(id)}`, { body: { name } })
+
+export const deletePasskey = (id: string) =>
+  noContent('DELETE', `${V1}/me/passkeys/${encodeURIComponent(id)}`)
+
+export const passkeyRegisterOptions = () =>
+  json<PasskeyOptions>('POST', `${V1}/me/passkeys/register/options`)
+
+export const passkeyRegisterVerify = (body: {
+  ceremonyId: string
+  credential: Record<string, unknown>
+  name?: string
+}) => json<Passkey>('POST', `${V1}/me/passkeys/register/verify`, { body })
+
+/** Sets the first password of a passkey-only account (needs a recent reauth) or changes it. */
+export const setPassword = (newPassword: string, currentPassword?: string) =>
+  noContent('PUT', `${V1}/me/password`, {
+    body: currentPassword ? { currentPassword, newPassword } : { newPassword },
+  })
+
+export const removePassword = () => noContent('DELETE', `${V1}/me/password`)
+
+/**
+ * Options for a passkey confirmation. The ceremony belongs to this session and to `intent`:
+ * 'reauth' (default) is finished at /web/reauth, 'app_auth' at /web/app-auth/complete.
+ */
+export const reauthOptions = (intent: 'reauth' | 'app_auth' = 'reauth') =>
+  json<PasskeyOptions>('POST', `${V1}/web/reauth/options`, { body: { intent } })
+
+export const reauth = (body: { password: string } | { ceremonyId: string; credential: Record<string, unknown> }) =>
+  noContent('POST', `${V1}/web/reauth`, { body })
+
+export const webPasskeyLoginOptions = () =>
+  json<PasskeyOptions>('POST', `${V1}/web/passkey/options`, { auth: false })
+
+export const webPasskeyLoginVerify = (body: {
+  ceremonyId: string
+  credential: Record<string, unknown>
+  attemptId?: string
+}) => json<WebSession>('POST', `${V1}/web/passkey/verify`, { body, auth: false, timeoutMs: LOCKED_REQUEST_TIMEOUT_MS })
+
+export interface PasskeySignupInput {
+  username: string
+  email?: string | null
+  inviteCode?: string | null
+  setupCode?: string | null
+}
+
+export const webPasskeySignupOptions = (body: PasskeySignupInput) =>
+  json<PasskeyOptions>('POST', `${V1}/web/register/passkey/options`, { body, auth: false })
+
+export const webPasskeySignupVerify = (
+  body: PasskeySignupInput & { ceremonyId: string; credential: Record<string, unknown>; name?: string; attemptId?: string },
+) => json<WebSession>('POST', `${V1}/web/register/passkey/verify`, { body, auth: false, timeoutMs: LOCKED_REQUEST_TIMEOUT_MS })
+
+export const redeemRecovery = (token: string, newPassword: string) =>
+  noContent('POST', `${V1}/auth/recovery/redeem`, { body: { token, newPassword }, auth: false })
+
+export const appAuthComplete = (body: AppAuthCompleteRequest) =>
+  json<AppAuthCompleteResponse>('POST', `${V1}/web/app-auth/complete`, { body })
+
+// --- end-to-end encryption ---------------------------------------------------------------------
+
+export const getE2ee = () => json<E2eeState>('GET', `${V1}/me/e2ee`)
+
+/** Aborts the account's staging encryption transition (any device may; docs/spec/e2ee.md section 10.3.7). */
+export const abortE2eeTransition = (id: string) => noContent('DELETE', `${V1}/me/e2ee/transitions/${id}`)
+
+/** PUT keyring with `If-Match`; answers the new version. */
+export const putKeyring = (keyring: unknown, version: number) =>
+  json<{ keyringVersion: number }>('PUT', `${V1}/me/e2ee/keyring`, {
+    body: keyring,
+    headers: { 'If-Match': `"${version}"` },
+  })

@@ -13,6 +13,8 @@ type Error struct {
 	Code              string
 	Message           string
 	RetryAfterSeconds int
+	// Extra holds additional top-level members of the error object (for example epoch on a 410).
+	Extra map[string]any
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
@@ -43,4 +45,15 @@ func Validation(msg string) *Error {
 }
 func Internal() *Error {
 	return New(http.StatusInternalServerError, "internal", "internal server error")
+}
+
+// With returns a copy of e that carries one more member in the error object.
+func (e *Error) With(key string, value any) *Error {
+	c := *e
+	c.Extra = make(map[string]any, len(e.Extra)+1)
+	for k, v := range e.Extra {
+		c.Extra[k] = v
+	}
+	c.Extra[key] = value
+	return &c
 }

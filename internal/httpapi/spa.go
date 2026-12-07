@@ -34,7 +34,10 @@ func reservedPath(p string) bool {
 		strings.HasPrefix(p, "/.well-known/") || p == "/healthz"
 }
 
-const contentSecurityPolicy = "default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; " +
+// script-src adds 'wasm-unsafe-eval' for libsodium (in-browser E2EE unlock); it does not allow eval().
+// worker-src 'self' lets the Argon2id Web Worker (assets/kdf.worker-*.js) run; the worker response
+// carries this same policy, so libsodium's WASM is allowed there too.
+const contentSecurityPolicy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; " +
 	"connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
 // newSPA serves a built single-page app from fsys: an existing file as is, any other path as

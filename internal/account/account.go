@@ -105,11 +105,11 @@ func (s *Service) Export(ctx context.Context, p *auth.Principal, meta ExportMeta
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	user, err := s.auth.Me(ctx, p.UserID)
+	user, err := s.auth.MeIn(ctx, tx, p.UserID)
 	if err != nil {
 		return err
 	}
-	devices, err := s.auth.ListDevices(ctx, p)
+	devices, err := s.auth.ListDevicesIn(ctx, tx, p)
 	if err != nil {
 		return err
 	}
@@ -120,6 +120,19 @@ func (s *Service) Export(ctx context.Context, p *auth.Principal, meta ExportMeta
 	reviewData, err := reviews.ExportData(ctx, tx, p.UserID)
 	if err != nil {
 		return err
+	}
+	var es struct {
+		Encryption string          `json:"encryption"`
+		Epoch      int             `json:"epoch"`
+		Keyring    json.RawMessage `json:"keyring"`
+	}
+	es.Keyring = json.RawMessage("null")
+	if err := tx.QueryRow(ctx, `select u.encryption, u.sync_epoch, k.body from users u
+		left join user_keyrings k on k.user_id = u.id where u.id = $1`, p.UserID).Scan(&es.Encryption, &es.Epoch, &es.Keyring); err != nil {
+		return err
+	}
+	if es.Keyring == nil {
+		es.Keyring = json.RawMessage("null")
 	}
 	// Open the first result set before the response starts, so a database error is still an
 	// ordinary error response.
@@ -154,6 +167,18 @@ func (s *Service) Export(ctx context.Context, p *auth.Principal, meta ExportMeta
 	}
 	raw(`,"user":`)
 	if err := write(user); err != nil {
+		return err
+	}
+	raw(`,"encryption":`)
+	if err := write(es.Encryption); err != nil {
+		return err
+	}
+	raw(`,"epoch":`)
+	if err := write(es.Epoch); err != nil {
+		return err
+	}
+	raw(`,"keyring":`)
+	if err := write(es.Keyring); err != nil {
 		return err
 	}
 	raw(`,"devices":`)

@@ -14,10 +14,23 @@ export function parseCookie(cookieString: string, name: string): string | null {
   return null
 }
 
-export const CSRF_COOKIE = 'shinsou_csrf'
+/**
+ * The csrf cookies of the web session: `__Host-shinsou_csrf` over TLS, `shinsou_csrf` when the server
+ * has none (docs/spec/web.md section 1.1).
+ */
+export const CSRF_COOKIES = ['__Host-shinsou_csrf', 'shinsou_csrf'] as const
+export const CSRF_COOKIE = CSRF_COOKIES[1]
+
+/**
+ * The name this page reads: over https only the prefixed cookie (a plain-named one can be planted from a
+ * parent domain and must not count), otherwise only the plain one.
+ */
+export function csrfCookieName(): string {
+  return typeof location !== 'undefined' && location.protocol === 'https:' ? CSRF_COOKIES[0] : CSRF_COOKIES[1]
+}
 
 export function readCsrfCookie(): string | null {
   if (typeof document === 'undefined') return null
-  const v = parseCookie(document.cookie, CSRF_COOKIE)
+  const v = parseCookie(document.cookie, csrfCookieName())
   return v && v.length > 0 ? v : null
 }

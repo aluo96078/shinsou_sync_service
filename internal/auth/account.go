@@ -52,27 +52,41 @@ func OtherActiveAdmins(locked []uuid.UUID, target uuid.UUID) int {
 	return n
 }
 
-// VerifyPassword checks the current password of a user.
+// VerifyPassword checks the current password of a user. An account without a password never
+// matches.
 func (s *Service) VerifyPassword(ctx context.Context, userID uuid.UUID, password string) error {
-	var hash string
+	var hash *string
 	if err := s.pool.QueryRow(ctx, `select password_hash from users where id = $1`, userID).Scan(&hash); err != nil {
 		return err
 	}
-	if !s.hasher.Verify(password, hash) {
+	if hash == nil {
+		s.hasher.DummyVerify(password)
+		return errInvalidCredentials()
+	}
+	if !s.hasher.Verify(password, *hash) {
 		return errInvalidCredentials()
 	}
 	return nil
 }
 
-// DeleteAccount permanently deletes the caller's account after checking the password. Devices,
-// tokens and synced records go with it through the foreign keys.
+// DeleteAccount permanently deletes the caller's account after checking the password (or, for a
+// passkey-only account, a recent reauth). Devices, tokens and synced records go with it through
+// the foreign keys.
 func (s *Service) DeleteAccount(ctx context.Context, p *Principal, password string) error {
-	if err := s.VerifyPassword(ctx, p.UserID, password); err != nil {
+	verified, err := s.confirmSensitive(ctx, p, password)
+	if err != nil {
 		return err
 	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		admins, err := LockActiveAdmins(ctx, tx)
 		if err != nil {
+			return err
+		}
+		c, err := s.LockCaller(ctx, tx, p, false)
+		if err != nil {
+			return err
+		}
+		if err := s.confirmedUnderLock(c, verified); err != nil {
 			return err
 		}
 		var (
@@ -101,9 +115,43 @@ func (s *Service) DeleteAccount(ctx context.Context, p *Principal, password stri
 }
 
 // LogoutRefreshToken signs out the device that owns the refresh token. An unknown token is not
-// an error: the caller clears its cookies either way.
-func (s *Service) LogoutRefreshToken(ctx context.Context, token string) error {
-	return s.RetireRefreshToken(ctx, token, uuid.Nil)
+// an error: the caller clears its cookies either way. A non-nil session is the sign-in the browser
+// tab remembers; the device is revoked only if that is still the device's session (checked under the
+// device lock), otherwise nothing is touched and signedOut is false: a tab that signed in earlier
+// must not end a newer sign-in of the same browser.
+func (s *Service) LogoutRefreshToken(ctx context.Context, token string, session *uuid.UUID) (signedOut bool, err error) {
+	signedOut = true
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		signedOut = true
+		var deviceID uuid.UUID
+		err := tx.QueryRow(ctx, `select device_id from refresh_tokens where token_hash = $1`, HashRefreshToken(token)).Scan(&deviceID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var current uuid.UUID
+		if err := tx.QueryRow(ctx, `select session_id from devices where id = $1 for update`, deviceID).Scan(&current); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if session != nil && *session != current {
+			signedOut = false
+			return nil
+		}
+		var still int
+		if err := tx.QueryRow(ctx, `select count(*)::int from refresh_tokens where token_hash = $1 and device_id = $2`, HashRefreshToken(token), deviceID).Scan(&still); err != nil {
+			return err
+		}
+		if still == 0 {
+			return nil
+		}
+		return revokeDevice(ctx, tx, deviceID)
+	})
+	return signedOut, err
 }
 
 // RetireRefreshToken signs out the device that owns the refresh token unless it is keep: the
@@ -119,6 +167,23 @@ func (s *Service) RetireRefreshToken(ctx context.Context, token string, keep uui
 			return err
 		}
 		if deviceID == keep {
+			return nil
+		}
+		// Under the device lock, the token must still be there: signing in again on the same device
+		// deletes its old refresh tokens under that lock, so a token that is gone belonged to a
+		// sign-in that was already replaced, and the new one must not be ended by it.
+		var locked uuid.UUID
+		if err := tx.QueryRow(ctx, `select id from devices where id = $1 for update`, deviceID).Scan(&locked); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		var still int
+		if err := tx.QueryRow(ctx, `select count(*)::int from refresh_tokens where token_hash = $1 and device_id = $2`, HashRefreshToken(token), deviceID).Scan(&still); err != nil {
+			return err
+		}
+		if still == 0 {
 			return nil
 		}
 		return revokeDevice(ctx, tx, deviceID)

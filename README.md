@@ -75,15 +75,26 @@ go run ./cmd/shinsou-server migrate     # 只執行遷移
 | `SHINSOU_SOCIAL_RATE_PER_MINUTE` / `_BURST` | `120` / `40` | 每位使用者的使用者搜尋與建立分享限流 |
 | `SHINSOU_REVIEWS` | `enabled` | 作品評論：`enabled` 或 `disabled`。關閉時評論端點回 `403 feature_disabled`；已有的資料保留，`/api/v1/mod/*` 仍可使用 |
 | `SHINSOU_VISITOR_BROWSING` | `disabled` | 未登入者能否唯讀瀏覽作品頁與評論：`enabled` 或 `disabled`（評論關閉時無效） |
+| `SHINSOU_PASSKEYS` | `enabled` | Passkey（WebAuthn）登入：`enabled` 或 `disabled`；RP ID 取自 `SHINSOU_PUBLIC_URL` 的主機名稱，**之後改網域會讓既有 Passkey 失效**（`docs/spec/passkey.md`） |
+| `SHINSOU_PASSWORDLESS` | `enabled` | 允許只用 Passkey 註冊、以及移除密碼：`enabled` 或 `disabled` |
+| `SHINSOU_E2EE` | `optional` | 端對端加密政策：`disabled`、`optional` 或 `required`（尚未啟用的帳號不能同步，回 `409 e2ee_setup_required`）；規格見 `docs/spec/e2ee.md` |
+| `SHINSOU_E2EE_BLINDING` | `user` | 記錄鍵盲化：`user`（使用者選擇）、`required` 或 `disabled` |
+| `SHINSOU_E2EE_SOCIAL` | `disclose` | 盲化帳號的分享與評論：`disclose`（主動揭露作品後可用）或 `disabled`（寫入回 `403 e2ee_social_disabled`） |
+| `SHINSOU_E2EE_STAGING_MAX_BYTES` | `1073741824` | 單一次加密模式轉換的暫存容量上限（位元組，預設 1 GiB），超過回 `413 staging_quota` |
+| `SHINSOU_ANDROID_APP_FINGERPRINTS` | 空 | 逗號分隔的 Android 簽章憑證 SHA-256 指紋；空值時不提供 `/.well-known/assetlinks.json` |
 | `SHINSOU_REVIEWS_PER_DAY` | `30` | 每位使用者 24 小時內可新增的評論與回覆合計（`0` = 不限） |
 | `SHINSOU_REPORTS_PER_DAY` | `20` | 每位使用者 24 小時內可提出的檢舉數（`0` = 不限） |
 | `SHINSOU_NEW_ACCOUNT_AGE` | `72h` | 註冊後多久以內算新帳號 |
 | `SHINSOU_NEW_ACCOUNT_POSTS_PER_DAY` | `5` | 新帳號 24 小時內可新增的評論與回覆合計（`0` = 不限） |
 | `SHINSOU_JOB_INTERVAL` | `1h` | 背景工作間隔 |
-| `SHINSOU_TOMBSTONE_RETENTION` | `2160h`（90 天） | 墓碑保留時間 |
+| `SHINSOU_TOMBSTONE_RETENTION` | `2160h`（90 天） | 墓碑保留時間。**下限 48 小時**（完整拉取游標最長 24 小時的兩倍），低於下限伺服器拒絕啟動 |
 | `SHINSOU_BATCH_RETENTION` | `24h` | 推送批次（冪等）保留時間 |
 | `SHINSOU_ACCESS_TOKEN_TTL` / `SHINSOU_REFRESH_TOKEN_TTL` | `15m` / `2160h` | 權杖有效期 |
+| `SHINSOU_REFRESH_GRACE` | `60s` | 原生 App 的 refresh 重試寬限期：剛被輪替的 refresh token 在這段時間內可以重複重試（回應遺失時，每次得到同一個新 token，直到新 token 被使用），不會被當成重用；需帶 `installationSecret`；`0` 關閉。網頁不受影響（網頁用不輪替的工作階段） |
+| `SHINSOU_WEB_SESSION_IDLE` / `SHINSOU_WEB_SESSION_MAX` | `168h` / `720h` | 網頁工作階段的閒置上限與絕對上限。閒置上限至少 `max(1h, 2 × SHINSOU_ACCESS_TOKEN_TTL)`；絕對上限不得小於閒置上限、不得超過 `9600h`；違反任一條伺服器拒絕啟動。網頁不受 `SHINSOU_REFRESH_TOKEN_TTL` 影響 |
 | `SHINSOU_LOG_LEVEL` | `info` | `debug`、`info`、`warn`、`error` |
+
+> **升級順序**：完整拉取協定已改變且不提供舊版 App 的相容模式。請**先發布新版 App、再升級伺服器**，否則已發布的舊版 App 在需要完整拉取時會卡在重複的完整重同步（`410`）。細節見 [docs/deploy/upgrading.md](docs/deploy/upgrading.md)。
 
 名稱、描述、註冊政策、信箱驗證政策、分享開關、評論開關、訪客瀏覽開關、服務條款與隱私權政策網址、聯絡方式這幾項，管理員可在網頁後台於執行期間覆寫（立即生效、不需重啟）；環境變數是預設值，後台把某項重設即回到預設值。
 

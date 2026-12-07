@@ -38,19 +38,28 @@ func TestWebRegisterSetsCookiesAndHidesRefreshToken(t *testing.T) {
 	if r.Status != 201 {
 		t.Fatalf("status %d: %s", r.Status, r.Body)
 	}
-	refresh, csrf := r.cookie("shinsou_refresh"), r.cookie("shinsou_csrf")
+	refresh, csrf := r.sessionCookie(), r.csrfCookie()
 	if refresh == nil || csrf == nil {
 		t.Fatalf("cookies missing: %+v", r.Cookies)
 	}
 	if strings.Contains(string(r.Body), "refreshToken") || strings.Contains(string(r.Body), refresh.Value) {
 		t.Fatalf("the refresh token must not be in the body: %s", r.Body)
 	}
-	ttl := int(e.cfg.RefreshTokenTTL.Seconds())
-	if !refresh.HttpOnly || refresh.SameSite != http.SameSiteLaxMode || refresh.Path != "/api/v1/web" || !refresh.Secure || refresh.MaxAge != ttl {
-		t.Errorf("refresh cookie attributes wrong: %+v", refresh)
+	if refresh.Name != "__Host-shinsou_session" || csrf.Name != "__Host-shinsou_csrf" {
+		t.Errorf("over TLS the cookies carry the __Host- prefix: %s %s", refresh.Name, csrf.Name)
 	}
-	if csrf.HttpOnly || csrf.SameSite != http.SameSiteLaxMode || csrf.Path != "/" || !csrf.Secure || csrf.MaxAge != ttl || csrf.Value == "" {
+	max := int(e.cfg.WebSessionMax.Seconds())
+	if !refresh.HttpOnly || refresh.SameSite != http.SameSiteStrictMode || refresh.Path != "/" || !refresh.Secure || refresh.Domain != "" || refresh.MaxAge > max || refresh.MaxAge < max-10 {
+		t.Errorf("session cookie attributes wrong: %+v", refresh)
+	}
+	if csrf.HttpOnly || csrf.SameSite != http.SameSiteStrictMode || csrf.Path != "/" || !csrf.Secure || csrf.Domain != "" || csrf.MaxAge != refresh.MaxAge || csrf.Value == "" {
 		t.Errorf("csrf cookie attributes wrong: %+v", csrf)
+	}
+	if !r.cleared("shinsou_refresh") {
+		t.Errorf("the old design's cookie is cleared: %+v", r.Cookies)
+	}
+	if len(refresh.Value) != 43 {
+		t.Errorf("session token = %q", refresh.Value)
 	}
 	var s webSession
 	mustJSON(t, r.Body, &s)
@@ -84,71 +93,118 @@ func TestWebRegisterSetsCookiesAndHidesRefreshToken(t *testing.T) {
 	}
 }
 
-func TestWebCookiesHaveNoSecureOnPlainHTTPPublicURL(t *testing.T) {
+func TestWebCookiesFallBackToPlainNamesWithoutTLS(t *testing.T) {
 	e := newEnv(t, func(c *config.Config) { c.PublicURL = "http://localhost:8080" })
 	r := e.webRegister("alice")
 	if r.Status != 201 {
 		t.Fatalf("status %d: %s", r.Status, r.Body)
 	}
-	if r.cookie("shinsou_refresh").Secure || r.cookie("shinsou_csrf").Secure {
-		t.Fatal("cookies must not be Secure when the public URL is http and the request is not TLS")
+	sess, csrf := r.cookie("shinsou_session"), r.cookie("shinsou_csrf")
+	if sess == nil || csrf == nil || r.cookie("__Host-shinsou_session") != nil || r.cookie("__Host-shinsou_csrf") != nil {
+		t.Fatalf("plain names only: %+v", r.Cookies)
+	}
+	if sess.Secure || csrf.Secure || sess.Path != "/api/v1/web" || csrf.Path != "/" || !sess.HttpOnly || csrf.HttpOnly || sess.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("fallback attributes: %+v %+v", sess, csrf)
+	}
+	// they work: the server accepts the plain names
+	rr := e.rawCall("POST", "/api/v1/web/refresh", nil, r.Cookies, "X-CSRF-Token", csrf.Value)
+	if rr.Status != 200 {
+		t.Fatalf("refresh with the plain names: %d %s", rr.Status, rr.Body)
 	}
 }
 
-func TestWebRefreshRotationAndReuse(t *testing.T) {
+// With both names present the __Host- one wins.
+func TestHostCookieWinsOverThePlainName(t *testing.T) {
+	e := newEnv(t)
+	a, b := e.webRegister("alice"), e.webRegister("bob")
+	cookies := []*http.Cookie{
+		{Name: "__Host-shinsou_session", Value: a.sessionCookie().Value},
+		{Name: "shinsou_session", Value: b.sessionCookie().Value},
+	}
+	r := e.rawCall("POST", "/api/v1/web/refresh", nil, cookies, "X-CSRF-Token", a.csrfCookie().Value)
+	var tok struct {
+		AccessToken string `json:"accessToken"`
+	}
+	mustJSON(t, r.Body, &tok)
+	if r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Body)
+	}
+	if me := expect[struct {
+		Username string `json:"username"`
+	}](e, 200, "GET", "/api/v1/me", tok.AccessToken, nil); me.Username != "alice" {
+		t.Fatalf("the plain name won: %s", me.Username)
+	}
+}
+
+func TestWebRefreshDoesNotRotateAndCanRunInParallel(t *testing.T) {
 	e := newEnv(t)
 	reg := e.webRegister("alice")
 	var s0 webSession
 	mustJSON(t, reg.Body, &s0)
-	cookies := reg.Cookies
-	csrf1 := reg.cookie("shinsou_csrf").Value
-
-	r := e.rawCall("POST", "/api/v1/web/refresh", nil, cookies, "X-CSRF-Token", csrf1)
-	if r.Status != 200 {
-		t.Fatalf("refresh: %d %s", r.Status, r.Body)
-	}
-	var tok struct {
-		AccessToken string `json:"accessToken"`
-		ExpiresAt   int64  `json:"accessTokenExpiresAt"`
-	}
-	mustJSON(t, r.Body, &tok)
-	if tok.AccessToken == "" || tok.ExpiresAt == 0 || strings.Contains(string(r.Body), "refresh") {
-		t.Fatalf("unexpected refresh body: %s", r.Body)
-	}
-	newRefresh, newCSRF := r.cookie("shinsou_refresh"), r.cookie("shinsou_csrf")
-	if newRefresh == nil || newRefresh.Value == reg.cookie("shinsou_refresh").Value || newCSRF == nil || newCSRF.Value == csrf1 {
-		t.Fatalf("both cookies must rotate: %+v", r.Cookies)
-	}
-	expect[map[string]any](e, 200, "GET", "/api/v1/me", tok.AccessToken, nil)
-
-	// The rotated cookie works once more...
-	r2 := e.rawCall("POST", "/api/v1/web/refresh", nil, r.Cookies, "X-CSRF-Token", newCSRF.Value)
-	if r2.Status != 200 {
-		t.Fatalf("second refresh: %d %s", r2.Status, r2.Body)
-	}
-	// ...but replaying the first one signs the browser out and clears the cookies.
-	reuse := e.rawCall("POST", "/api/v1/web/refresh", nil, cookies, "X-CSRF-Token", csrf1)
-	if reuse.Status != 401 || reuse.errCode() != "refresh_token_reused" {
-		t.Fatalf("reuse: %d %s", reuse.Status, reuse.Body)
-	}
-	for _, name := range []string{"shinsou_refresh", "shinsou_csrf"} {
-		c := reuse.cookie(name)
-		if c == nil || c.MaxAge >= 0 || c.Value != "" {
-			t.Errorf("%s was not cleared: %+v", name, c)
+	csrf := reg.csrfCookie().Value
+	one := func() (rawResp, string) {
+		r := e.rawCall("POST", "/api/v1/web/refresh", nil, reg.Cookies, "X-CSRF-Token", csrf)
+		var tok struct {
+			AccessToken string `json:"accessToken"`
+			UserID      string `json:"userId"`
+			SessionID   string `json:"sessionId"`
+			ExpiresAt   int64  `json:"sessionExpiresAt"`
 		}
+		mustJSON(t, r.Body, &tok)
+		if r.Status == 200 && (tok.AccessToken == "" || tok.UserID == "" || tok.SessionID == "" || tok.ExpiresAt == 0 || strings.Contains(string(r.Body), "refresh")) {
+			t.Errorf("unexpected body: %s", r.Body)
+		}
+		return r, tok.AccessToken
 	}
-	e.expectErr(401, "unauthorized", "GET", "/api/v1/me", tok.AccessToken, nil)
+	seen := map[string]bool{s0.AccessToken: true}
+	for i := 0; i < 20; i++ {
+		r, tok := one()
+		if r.Status != 200 || len(r.Cookies) != 0 || r.Header.Get("Set-Cookie") != "" {
+			t.Fatalf("refresh %d: %d %s (cookies %v)", i, r.Status, r.Body, r.Cookies)
+		}
+		if seen[tok] {
+			t.Fatalf("refresh %d repeated an access token", i)
+		}
+		seen[tok] = true
+	}
+	// 20 at once
+	type res struct {
+		r   rawResp
+		tok string
+	}
+	out := make(chan res, 20)
+	for i := 0; i < 20; i++ {
+		go func() { r, tok := one(); out <- res{r, tok} }()
+	}
+	parallel := map[string]bool{}
+	for i := 0; i < 20; i++ {
+		x := <-out
+		if x.r.Status != 200 || len(x.r.Cookies) != 0 || parallel[x.tok] || seen[x.tok] {
+			t.Fatalf("parallel refresh: %d %s", x.r.Status, x.r.Body)
+		}
+		parallel[x.tok] = true
+	}
+	// the device is not revoked, and every access token issued earlier still works
+	for tok := range seen {
+		expect[map[string]any](e, 200, "GET", "/api/v1/me", tok, nil)
+	}
+	for tok := range parallel {
+		expect[map[string]any](e, 200, "GET", "/api/v1/me", tok, nil)
+	}
+	if n := countWhere(t, e, `select count(*) from devices where id = $1 and revoked_at is null`, s0.Device.ID); n != 1 {
+		t.Fatal("the device was revoked")
+	}
 }
 
 func TestWebRefreshNeedsCookieAndCSRF(t *testing.T) {
 	e := newEnv(t)
 	a := e.webRegister("alice")
 	b := e.webRegister("bob")
-	acookies, acsrf := a.Cookies, a.cookie("shinsou_csrf").Value
-	bcsrf := b.cookie("shinsou_csrf").Value
+	acookies, acsrf := a.Cookies, a.csrfCookie().Value
+	bcsrf := b.csrfCookie().Value
 
 	noCookie := e.rawCall("POST", "/api/v1/web/refresh", nil, nil, "X-CSRF-Token", acsrf)
-	if noCookie.Status != 401 || noCookie.cookie("shinsou_refresh") == nil || noCookie.cookie("shinsou_refresh").MaxAge >= 0 {
+	if noCookie.Status != 401 || len(noCookie.Cookies) != 0 { // a refresh never writes or clears the session cookies
 		t.Fatalf("no cookie: %d %s", noCookie.Status, noCookie.Body)
 	}
 	for name, hdr := range map[string][]string{
@@ -163,7 +219,7 @@ func TestWebRefreshNeedsCookieAndCSRF(t *testing.T) {
 		if r.Status != 403 || r.errCode() != "csrf_failed" {
 			t.Errorf("%s: %d %s", name, r.Status, r.Body)
 		}
-		if r.cookie("shinsou_refresh") != nil {
+		if len(r.Cookies) != 0 {
 			t.Errorf("%s: a CSRF failure must not touch the cookies", name)
 		}
 	}
@@ -177,7 +233,9 @@ func TestWebRefreshNeedsCookieAndCSRF(t *testing.T) {
 		if r.Status != 200 {
 			t.Fatalf("origin %q: %d %s", origin, r.Status, r.Body)
 		}
-		acookies, acsrf = r.Cookies, r.cookie("shinsou_csrf").Value
+		if len(r.Cookies) != 0 {
+			t.Fatalf("a refresh must not write cookies: %+v", r.Cookies)
+		}
 	}
 }
 
@@ -186,7 +244,7 @@ func TestWebLogout(t *testing.T) {
 	reg := e.webRegister("alice")
 	var s webSession
 	mustJSON(t, reg.Body, &s)
-	csrf := reg.cookie("shinsou_csrf").Value
+	csrf := reg.csrfCookie().Value
 
 	if r := e.rawCall("POST", "/api/v1/web/logout", nil, reg.Cookies); r.Status != 403 || r.errCode() != "csrf_failed" {
 		t.Fatalf("logout without csrf: %d %s", r.Status, r.Body)
@@ -197,7 +255,7 @@ func TestWebLogout(t *testing.T) {
 	expect[map[string]any](e, 200, "GET", "/api/v1/me", s.AccessToken, nil)
 
 	r := e.rawCall("POST", "/api/v1/web/logout", nil, reg.Cookies, "X-CSRF-Token", csrf)
-	if r.Status != 204 || r.cookie("shinsou_refresh").MaxAge >= 0 || r.cookie("shinsou_csrf").MaxAge >= 0 {
+	if r.Status != 204 || !r.cleared("__Host-shinsou_session") || !r.cleared("__Host-shinsou_csrf") || !r.cleared("shinsou_session") {
 		t.Fatalf("logout: %d %+v", r.Status, r.Cookies)
 	}
 	e.expectErr(401, "unauthorized", "GET", "/api/v1/me", s.AccessToken, nil)
@@ -205,7 +263,7 @@ func TestWebLogout(t *testing.T) {
 		t.Fatalf("refresh after logout: %d", again.Status)
 	}
 	// Without a cookie there is nothing to protect: still 204 and the cookies are cleared.
-	if r := e.rawCall("POST", "/api/v1/web/logout", nil, nil); r.Status != 204 || r.cookie("shinsou_refresh") == nil {
+	if r := e.rawCall("POST", "/api/v1/web/logout", nil, nil); r.Status != 204 || !r.cleared("__Host-shinsou_session") {
 		t.Fatalf("anonymous logout: %d", r.Status)
 	}
 }
@@ -273,7 +331,7 @@ func TestWebSigningInAgainFromTheSameBrowserKeepsOneDevice(t *testing.T) {
 	if browser == nil || !browser.HttpOnly || browser.Path != "/api/v1/web" || browser.MaxAge <= 0 {
 		t.Fatalf("device cookie: %+v", browser)
 	}
-	csrf := reg.cookie("shinsou_csrf").Value
+	csrf := reg.csrfCookie().Value
 
 	// The session is lost without a sign-out (cookies expired, storage cleared by hand): only the
 	// device cookie comes back.
@@ -299,7 +357,7 @@ func TestWebSigningInAgainFromTheSameBrowserKeepsOneDevice(t *testing.T) {
 	}
 
 	// Signing out and in again is still one device, and what was issued before the sign-out stays dead.
-	out := e.rawCall("POST", "/api/v1/web/logout", nil, again.Cookies, "X-CSRF-Token", again.cookie("shinsou_csrf").Value)
+	out := e.rawCall("POST", "/api/v1/web/logout", nil, again.Cookies, "X-CSRF-Token", again.csrfCookie().Value)
 	if out.Status != 204 || out.cookie("shinsou_device") != nil {
 		t.Fatalf("logout: %d %+v", out.Status, out.Cookies)
 	}
@@ -327,7 +385,7 @@ func TestWebSignInEndsTheSessionTheBrowserHeld(t *testing.T) {
 	reg := e.webRegister("alice")
 	var old webSession
 	mustJSON(t, reg.Body, &old)
-	legacy := []*http.Cookie{reg.cookie("shinsou_refresh"), reg.cookie("shinsou_csrf")}
+	legacy := []*http.Cookie{reg.sessionCookie(), reg.csrfCookie()}
 
 	again := e.rawCall("POST", "/api/v1/web/login", map[string]any{"username": "alice", "password": "correct horse"}, legacy)
 	var s webSession
@@ -362,7 +420,7 @@ func TestWebConcurrentSignInsFromOneBrowserShareOneDevice(t *testing.T) {
 	e := newEnv(t)
 	reg := e.webRegister("alice")
 	browser := []*http.Cookie{reg.cookie("shinsou_device")}
-	csrf := reg.cookie("shinsou_csrf").Value
+	csrf := reg.csrfCookie().Value
 	if r := e.rawCall("POST", "/api/v1/web/logout", nil, reg.Cookies, "X-CSRF-Token", csrf); r.Status != 204 {
 		t.Fatalf("logout: %d", r.Status)
 	}

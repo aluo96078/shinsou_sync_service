@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
+import { reloadMe } from '@/api/auth'
 import { clearSession, session } from '@/api/session'
 import {
   changeEmail,
@@ -8,19 +9,28 @@ import {
   deleteAccount,
   exportAccount,
   getUsage,
+  removePassword,
+  setPassword,
 } from '@/api/endpoints'
 import type { Usage } from '@/api/types'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
+import E2eeSection from '@/components/E2eeSection.vue'
 import ErrorNote from '@/components/ErrorNote.vue'
 import FormField from '@/components/FormField.vue'
+import PasskeySection from '@/components/PasskeySection.vue'
 import { errorMessage, formatDate, formatNumber, formatPercent, t } from '@/i18n'
 import { filenameFromDisposition } from '@/lib/contentDisposition'
 import { useAction } from '@/lib/useAction'
 import { useResendVerification } from '@/lib/useResend'
-import { verificationPolicy } from '@/stores/instance'
+import { passkeysFeature, passwordlessFeature, verificationPolicy } from '@/stores/instance'
+import { withReauth } from '@/stores/reauth'
 
 const router = useRouter()
 const user = computed(() => session.user)
+// A passkey-only account has no password: sensitive changes ask for a fresh passkey confirmation
+// (the reauth dialog) instead of a password field.
+const hasPassword = computed(() => user.value?.hasPassword !== false)
+const e2eeRefresh = ref(0)
 
 // --- email -------------------------------------------------------------------------------------
 const newEmail = ref('')
@@ -32,7 +42,7 @@ const canRemoveEmail = computed(() => !!user.value?.email && verificationPolicy.
 
 async function saveEmail(email: string | null): Promise<void> {
   emailDone.value = null
-  const updated = await emailAction.run(() => changeEmail(email, emailPassword.value))
+  const updated = await emailAction.run(() => withReauth(() => changeEmail(email, emailPassword.value)))
   if (updated) {
     session.user = updated
     emailPassword.value = ''
@@ -61,12 +71,34 @@ async function savePassword(): Promise<void> {
     return
   }
   const ok = await pwAction.run(async () => {
-    await changePassword(curPassword.value, nextPassword.value)
+    if (hasPassword.value) await changePassword(curPassword.value, nextPassword.value)
+    else await withReauth(() => setPassword(nextPassword.value))
     return true
   })
   if (ok) {
     curPassword.value = nextPassword.value = nextConfirm.value = ''
-    pwDone.value = t('account.passwordSaved')
+    pwDone.value = hasPassword.value ? t('account.passwordSaved') : t('account.passwordSet')
+    await reloadMe()
+    e2eeRefresh.value++
+  }
+}
+
+// Passkey-only: drop the password (needs a passkey and the passwordless setting).
+const removePwOpen = ref(false)
+const removePwAction = useAction()
+const canRemovePassword = computed(
+  () => hasPassword.value && (user.value?.passkeyCount ?? 0) > 0 && passkeysFeature.value && passwordlessFeature.value,
+)
+
+async function confirmRemovePassword(): Promise<void> {
+  const ok = await removePwAction.run(async () => {
+    await withReauth(() => removePassword())
+    return true
+  })
+  if (ok) {
+    removePwOpen.value = false
+    await reloadMe()
+    pwDone.value = t('account.passwordRemoved')
   }
 }
 
@@ -93,9 +125,9 @@ const exportAction = useAction()
 
 async function download(): Promise<void> {
   await exportAction.run(async () => {
-    const res = await exportAccount()
-    const blob = await res.blob()
-    const name = filenameFromDisposition(res.headers.get('Content-Disposition'), 'shinsou-export.json')
+    // body 讀完前都在追蹤中：身分改變時整個下載會被中止，不會把別人的匯出存成檔案。
+    const { blob, contentDisposition } = await exportAccount()
+    const name = filenameFromDisposition(contentDisposition, 'shinsou-export.json')
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
@@ -120,7 +152,7 @@ function openDelete(): void {
 
 async function confirmDelete(): Promise<void> {
   const ok = await deleteAction.run(async () => {
-    await deleteAccount(deletePassword.value)
+    await withReauth(() => deleteAccount(deletePassword.value))
     return true
   })
   if (ok) {
@@ -175,7 +207,7 @@ async function confirmDelete(): Promise<void> {
             <input :id="id" v-model="newEmail" type="email" autocomplete="email" required :aria-describedby="describedby" />
           </template>
         </FormField>
-        <FormField :label="$t('field.currentPassword')">
+        <FormField v-if="hasPassword" :label="$t('field.currentPassword')">
           <template #default="{ id }">
             <input :id="id" v-model="emailPassword" type="password" autocomplete="current-password" required />
           </template>
@@ -188,7 +220,7 @@ async function confirmDelete(): Promise<void> {
             v-if="canRemoveEmail"
             type="button"
             class="btn"
-            :disabled="emailAction.busy.value || !emailPassword"
+            :disabled="emailAction.busy.value || (hasPassword && !emailPassword)"
             @click="saveEmail(null)"
           >
             {{ $t('account.removeEmail') }}
@@ -199,8 +231,9 @@ async function confirmDelete(): Promise<void> {
 
     <section class="card" aria-labelledby="password-title">
       <h2 id="password-title">{{ $t('account.password') }}</h2>
+      <p v-if="!hasPassword" class="muted">{{ $t('account.passwordNone') }}</p>
       <form @submit.prevent="savePassword">
-        <FormField :label="$t('field.currentPassword')">
+        <FormField v-if="hasPassword" :label="$t('field.currentPassword')">
           <template #default="{ id }">
             <input :id="id" v-model="curPassword" type="password" autocomplete="current-password" required />
           </template>
@@ -218,10 +251,16 @@ async function confirmDelete(): Promise<void> {
         <ErrorNote :message="pwLocalError ?? pwAction.error.value" />
         <ErrorNote :message="pwDone" kind="success" />
         <div class="form-actions">
-          <button type="submit" class="btn btn-primary" :disabled="pwAction.busy.value">{{ $t('common.save') }}</button>
+          <button type="submit" class="btn btn-primary" :disabled="pwAction.busy.value">{{ hasPassword ? $t('common.save') : $t('account.passwordSetButton') }}</button>
+          <button v-if="canRemovePassword" type="button" class="btn" :disabled="pwAction.busy.value" @click="removePwOpen = true">
+            {{ $t('account.passwordRemoveButton') }}
+          </button>
         </div>
       </form>
     </section>
+
+    <PasskeySection @changed="e2eeRefresh++" />
+    <E2eeSection :refresh-key="e2eeRefresh" />
 
     <section class="card" aria-labelledby="usage-title">
       <h2 id="usage-title">{{ $t('account.usage') }}</h2>
@@ -271,6 +310,18 @@ async function confirmDelete(): Promise<void> {
     </section>
 
     <ConfirmDialog
+      :open="removePwOpen"
+      :title="$t('account.passwordRemoveTitle')"
+      :message="$t('account.passwordRemoveBody')"
+      :confirm-label="$t('account.passwordRemoveButton')"
+      danger
+      :busy="removePwAction.busy.value"
+      :error="removePwAction.error.value"
+      @confirm="confirmRemovePassword"
+      @cancel="removePwOpen = false"
+    />
+
+    <ConfirmDialog
       :open="deleteOpen"
       :title="$t('account.deleteTitle')"
       :message="$t('account.deleteBody')"
@@ -280,11 +331,11 @@ async function confirmDelete(): Promise<void> {
       :error="deleteAction.error.value"
       :expect-text="user.username"
       :expect-label="$t('account.deleteType', { username: user.username })"
-      :can-confirm="deletePassword.length > 0"
+      :can-confirm="!hasPassword || deletePassword.length > 0"
       @confirm="confirmDelete"
       @cancel="deleteOpen = false"
     >
-      <FormField :label="$t('field.password')">
+      <FormField v-if="hasPassword" :label="$t('field.password')">
         <template #default="{ id }">
           <input :id="id" v-model="deletePassword" type="password" autocomplete="current-password" />
         </template>

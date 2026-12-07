@@ -91,7 +91,7 @@ func TestSPASecurityHeaders(t *testing.T) {
 	for _, path := range []string{"/", "/library", "/assets/app-3f9a1c.js", "/favicon.svg"} {
 		resp, _ := e.get("GET", path)
 		h := resp.Header
-		if h.Get("Content-Security-Policy") != "default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" ||
+		if h.Get("Content-Security-Policy") != "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" ||
 			h.Get("X-Frame-Options") != "DENY" || h.Get("Referrer-Policy") != "no-referrer" || h.Get("X-Content-Type-Options") != "nosniff" {
 			t.Errorf("%s: headers %v", path, h)
 		}

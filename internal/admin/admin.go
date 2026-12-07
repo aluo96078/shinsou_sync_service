@@ -44,6 +44,20 @@ type Overview struct {
 	Records        int  `json:"records"`
 	Works          int  `json:"works"`
 	EmailAvailable bool `json:"emailAvailable"`
+	// Passkeys is the WebAuthn state. The relying party fields are filled in by the HTTP layer.
+	Passkeys struct {
+		Enabled     bool   `json:"enabled"`
+		Available   bool   `json:"available"`
+		Unavailable string `json:"unavailable,omitempty"`
+		RPID        string `json:"rpId"`
+		// StoredRPID is the RP ID passkeys were registered under ("" before the first run).
+		StoredRPID string `json:"storedRpId"`
+		// RPIDChanged is true when SHINSOU_PUBLIC_URL moved to another host: existing passkeys
+		// stop working until the change is accepted or reverted.
+		RPIDChanged      bool `json:"rpIdChanged"`
+		Credentials      int  `json:"credentials"`
+		PasskeyOnlyUsers int  `json:"passkeyOnlyUsers"`
+	} `json:"passkeys"`
 }
 
 // Overview counts what the instance holds.
@@ -54,6 +68,11 @@ func (s *Service) Overview(ctx context.Context) (*Overview, error) {
 			(select count(*) from users where status = 'suspended'), (select count(*) from users where role = 'admin'),
 			(select count(*) from devices where revoked_at is null), (select count(*) from sync_records), (select count(*) from works)`).
 		Scan(&o.Users.Total, &o.Users.Active, &o.Users.Suspended, &o.Users.Admins, &o.Devices, &o.Records, &o.Works)
+	if err != nil {
+		return nil, err
+	}
+	err = s.pool.QueryRow(ctx, `select (select count(*) from webauthn_credentials), (select count(*) from users where password_hash is null)`).
+		Scan(&o.Passkeys.Credentials, &o.Passkeys.PasskeyOnlyUsers)
 	return o, err
 }
 

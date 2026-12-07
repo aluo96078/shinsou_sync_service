@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "Shinsou Sync API",
-    "description": "Server endpoints (api/openapi.yaml): instance, auth, account, web, devices, sync, library, social, reviews, moderation and admin. Run Register or Login first; the test scripts store the tokens. The Web folder uses cookies (shinsou_refresh, shinsou_csrf) and the X-CSRF-Token header instead of a refresh token in the body. Admin requests need an administrator's token. Requires a server at {{baseUrl}}.",
+    "description": "Server endpoints (api/openapi.yaml): instance, auth, passkeys, e2ee, account, web, devices, sync, library, social, reviews, moderation and admin. Run Register or Login first; the test scripts store the tokens. The Web folder uses cookies (shinsou_refresh, shinsou_csrf) and the X-CSRF-Token header instead of a refresh token in the body. Admin requests need an administrator's token. Requires a server at {{baseUrl}}. Passkey requests need a real authenticator for the credential JSON (see the Passkeys folder descriptions).",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "auth": {
@@ -145,6 +145,126 @@
     {
       "key": "reportId",
       "value": ""
+    },
+    {
+      "key": "ceremonyId",
+      "value": ""
+    },
+    {
+      "key": "publicKeyOptions",
+      "value": ""
+    },
+    {
+      "key": "credentialJson",
+      "value": "{}"
+    },
+    {
+      "key": "passkeyId",
+      "value": ""
+    },
+    {
+      "key": "recoveryToken",
+      "value": ""
+    },
+    {
+      "key": "e2eeEpoch",
+      "value": "0"
+    },
+    {
+      "key": "e2eeMode",
+      "value": "e2ee"
+    },
+    {
+      "key": "syncSeq",
+      "value": "0"
+    },
+    {
+      "key": "keyringVersion",
+      "value": "0"
+    },
+    {
+      "key": "keyringJson",
+      "value": ""
+    },
+    {
+      "key": "handoffId",
+      "value": ""
+    },
+    {
+      "key": "handoffPublicKey",
+      "value": ""
+    },
+    {
+      "key": "handoffSealed",
+      "value": ""
+    },
+    {
+      "key": "appCodeVerifier",
+      "value": ""
+    },
+    {
+      "key": "appCode",
+      "value": ""
+    },
+    {
+      "key": "appRedirectUri",
+      "value": "shinsou://auth/callback"
+    },
+    {
+      "key": "transitionId",
+      "value": ""
+    },
+    {
+      "key": "sourceAfter",
+      "value": "0"
+    },
+    {
+      "key": "installationId",
+      "value": ""
+    },
+    {
+      "key": "installationSecret",
+      "value": ""
+    },
+    {
+      "key": "pullCursor",
+      "value": ""
+    },
+    {
+      "key": "pullSince",
+      "value": ""
+    },
+    {
+      "key": "pullCheckpoint",
+      "value": ""
+    },
+    {
+      "key": "catchupSince",
+      "value": ""
+    },
+    {
+      "key": "previousAccessToken",
+      "value": ""
+    },
+    {
+      "key": "refreshAttemptId",
+      "value": ""
+    },
+    {
+      "key": "lastRefreshAttemptId",
+      "value": ""
+    },
+    {
+      "key": "previousRefreshToken",
+      "value": ""
+    },
+    {
+      "key": "pinnedParentToken",
+      "value": ""
+    },
+    {
+      "key": "pinnedAttemptId",
+      "value": ""
     }
   ],
   "item": [
@@ -209,6 +329,39 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Asset links (Android)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/.well-known/assetlinks.json",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                ".well-known",
+                "assetlinks.json"
+              ],
+              "query": []
+            },
+            "description": "404 unless SHINSOU_ANDROID_APP_FINGERPRINTS is set.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 or 404', () => pm.expect([200, 404]).to.include(pm.response.code));"
                 ]
               }
             }
@@ -297,9 +450,24 @@
             },
             "auth": {
               "type": "noauth"
-            }
+            },
+            "description": "Add device.installationId (UUID) and device.installationSecret (32 random bytes, base64url without padding, exactly 43 characters) to claim the same device on a repeat sign-in: leave both out unless you mean to (Postman would send a literal {{installationId}} for an unset variable, which is a 400). The id alone proves nothing: without the secret, or with a wrong one, a new device is created and nothing tells whether the id is in use. installationId not a UUID or empty: 400; secret malformed or empty: 422; a missing secret is not an error. A device the user deleted is never claimed."
           },
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Adds the installation fields only when both collection variables are set.",
+                  "const id = pm.collectionVariables.get('installationId'), sec = pm.collectionVariables.get('installationSecret');",
+                  "const body = JSON.parse(pm.request.body.raw);",
+                  "if (id) body.device.installationId = id;",
+                  "if (id && sec) body.device.installationSecret = sec;",
+                  "pm.request.body.raw = JSON.stringify(body, null, 2);"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -310,7 +478,8 @@
                   "pm.collectionVariables.set('accessToken', j.accessToken);",
                   "pm.collectionVariables.set('refreshToken', j.refreshToken);",
                   "if (j.device) { pm.collectionVariables.set('deviceId', j.device.id); pm.collectionVariables.set('syncDeviceId', j.device.syncDeviceId); }",
-                  "if (j.user) { pm.collectionVariables.set('userId', j.user.id); }"
+                  "if (j.user) { pm.collectionVariables.set('userId', j.user.id); }",
+                  "{ const b = pm.response.json(); if (pm.response.code === 200 || pm.response.code === 201) { pm.test('carries userId and sessionId', () => { pm.expect(b.userId).to.be.a('string'); pm.expect(b.sessionId).to.be.a('string'); }); } }"
                 ]
               }
             }
@@ -339,7 +508,7 @@
               ],
               "query": []
             },
-            "description": "Rotates the refresh token. Sending an old one again signs the device out (refresh_token_reused).",
+            "description": "Rotates the refresh token. Sending an old one again signs the device out (refresh_token_reused). Idempotent retry (docs/spec/passkey.md section 16): when the answer was lost, send the same refreshToken with the same installationSecret again within refreshGraceSeconds (login and refresh answers carry it; 0 means do not retry): while the new token has not been used you get the same new refresh token again, any number of times. Without a matching installationSecret, after the grace, or once the new token was used, presenting the old token is reuse and revokes the device. installationSecret: 43 base64url characters; null is the same as absent; malformed is 422. The token family remembers its channel: a browser's token here is 401 unauthorized (nothing is revoked); rows from before the channel was recorded count as native. 422 validation_failed for a malformed installationSecret. refreshAttemptId (22-64 characters of A-Z a-z 0-9 - _; null is the same as absent; anything else is 422) names this logical refresh attempt: every repeat of the same attempt (same parent token) sends the same id; a new parent token is a new attempt. The pre-request script makes one only when {{refreshAttemptId}} is empty and the test script clears it only after a 200 with valid tokens (a failed refresh keeps the credentials and the id, so the retry is the same attempt). The first successful refresh also pins its parent token T and id ({{pinnedParentToken}}, {{pinnedAttemptId}}) for the two examples below. The response carries refreshAttemptIds: true (this server records the id). docs/spec/passkey.md section 16.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}"
@@ -350,14 +519,156 @@
           },
           "event": [
             {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const sec = pm.collectionVariables.get('installationSecret');",
+                  "// one random id per logical refresh attempt (per parent token): made only when there is none, reused by repeats\nlet id = pm.collectionVariables.get('refreshAttemptId');\nif (!id) { id = (pm.variables.replaceIn('{{$guid}}') + pm.variables.replaceIn('{{$guid}}')).replace(/-/g, '').slice(0, 43); pm.collectionVariables.set('refreshAttemptId', id); }",
+                  "const body = JSON.parse(pm.request.body.raw);",
+                  "if (sec) body.installationSecret = sec;",
+                  "body.refreshAttemptId = pm.collectionVariables.get('refreshAttemptId');",
+                  "pm.request.body.raw = JSON.stringify(body, null, 2);",
+                  "pm.variables.set('parentToken', pm.collectionVariables.get('refreshToken'));"
+                ]
+              }
+            },
+            {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('status 200', () => pm.response.to.have.status(200));",
-                  "const j = pm.response.json();",
-                  "pm.collectionVariables.set('accessToken', j.accessToken);",
-                  "pm.collectionVariables.set('refreshToken', j.refreshToken);"
+                  "if (pm.response.code === 200) {",
+                  "  const j = pm.response.json();",
+                  "  pm.test('the server records refresh attempt ids', () => pm.expect(j.refreshAttemptIds).to.eql(true));",
+                  "  if (typeof j.accessToken === 'string' && typeof j.refreshToken === 'string') {",
+                  "    // pin the first parent T and its attempt id for the late-repeat examples (kept while they are not used up)",
+                  "    if (!pm.collectionVariables.get('pinnedParentToken')) {",
+                  "      pm.collectionVariables.set('pinnedParentToken', pm.variables.get('parentToken'));",
+                  "      pm.collectionVariables.set('pinnedAttemptId', JSON.parse(pm.request.body.raw).refreshAttemptId);",
+                  "    }",
+                  "    pm.collectionVariables.set('accessToken', j.accessToken);",
+                  "    pm.collectionVariables.set('refreshToken', j.refreshToken);",
+                  "    // only a successful refresh ends the attempt: the next one is a new attempt",
+                  "    pm.collectionVariables.set('refreshAttemptId', '');",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refresh token (late repeat, same attempt)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/refresh",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "refresh"
+              ],
+              "query": []
+            },
+            "description": "Run Refresh token twice first (T -> C, then C -> D, so C is used and T is long past): sends the PINNED parent token T ({{pinnedParentToken}}) again with the SAME attempt id it was rotated with ({{pinnedAttemptId}}) and the installation secret, as a late repeat of that attempt would arrive. Expected 401 refresh_retry_expired: nothing is issued, nothing is revoked, and GET /me with the current access token is still 200. Both examples use the same pinned T.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}"
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = { refreshToken: pm.collectionVariables.get('pinnedParentToken'), refreshAttemptId: pm.collectionVariables.get('pinnedAttemptId') };",
+                  "if (!body.refreshToken || !body.refreshAttemptId) { throw new Error('run Refresh token first: no pinned parent token'); }",
+                  "const sec = pm.collectionVariables.get('installationSecret'); if (sec) body.installationSecret = sec;",
+                  "pm.request.body.raw = JSON.stringify(body, null, 2);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('401 refresh_retry_expired', () => { pm.response.to.have.status(401); pm.expect(pm.response.json().error.code).to.eql('refresh_retry_expired'); });",
+                  "pm.test('no token is issued', () => { const j = pm.response.json(); pm.expect(j.accessToken).to.be.undefined; pm.expect(j.refreshToken).to.be.undefined; });",
+                  "pm.sendRequest({ url: pm.variables.replaceIn('{{baseUrl}}/api/v1/me'), method: 'GET', header: { Authorization: 'Bearer ' + pm.collectionVariables.get('accessToken') } }, (err, res) => { pm.test('the device is still signed in (GET /me is 200)', () => { pm.expect(err).to.be.null; pm.expect(res.code).to.eql(200); }); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refresh token (reuse, other attempt)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/refresh",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "refresh"
+              ],
+              "query": []
+            },
+            "description": "DESTRUCTIVE: sends the same pinned parent token T with ANOTHER attempt id. That is reuse: 401 refresh_token_reused and the device is signed out (sign in again afterwards; the pin is cleared). An id that does not match the first rotation's gets no late-repeat treatment.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}"
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = { refreshToken: pm.collectionVariables.get('pinnedParentToken'), refreshAttemptId: (pm.variables.replaceIn('{{$guid}}') + pm.variables.replaceIn('{{$guid}}')).replace(/-/g, '').slice(0, 43) };",
+                  "if (!body.refreshToken) { throw new Error('run Refresh token first: no pinned parent token'); }",
+                  "const sec = pm.collectionVariables.get('installationSecret'); if (sec) body.installationSecret = sec;",
+                  "pm.request.body.raw = JSON.stringify(body, null, 2);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('401 refresh_token_reused', () => { pm.response.to.have.status(401); pm.expect(pm.response.json().error.code).to.eql('refresh_token_reused'); });",
+                  "pm.collectionVariables.set('pinnedParentToken', ''); pm.collectionVariables.set('pinnedAttemptId', '');"
                 ]
               }
             }
@@ -380,7 +691,8 @@
                 "logout"
               ],
               "query": []
-            }
+            },
+            "description": " Revokes the device only if the token's session is still the device's current one."
           },
           "event": [
             {
@@ -595,6 +907,1675 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('status 204', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Passkeys",
+      "item": [
+        {
+          "name": "Reauth options (passkey)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/reauth/options",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "reauth",
+                "options"
+              ],
+              "query": []
+            },
+            "description": "Allow list of the caller's passkeys for a passkey confirmation. Optional body {\"intent\": \"reauth\" | \"app_auth\"} (default reauth) names what the assertion is for. The ceremony is bound to this session and intent, so another session of the account cannot finish it (400 bad_request, and the ceremony is not burned). reauth is finished at Reauth with passkey; for the /app-auth hand-off send app_auth and finish at App hand-off complete.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"intent\": \"reauth\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.collectionVariables.set('ceremonyId', j.ceremonyId);",
+                  "pm.collectionVariables.set('publicKeyOptions', JSON.stringify(j.publicKey));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reauth with password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/reauth",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "reauth"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"password\": \"{{password}}\"\n}"
+            },
+            "description": "Marks this device as recently confirmed for 5 minutes. Needed before adding or deleting a passkey, removing the password and (on passkey-only accounts) setting a password."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 204', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reauth with passkey",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/reauth",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "reauth"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"ceremonyId\": \"{{ceremonyId}}\",\n  \"credential\": {{credentialJson}}\n}"
+            },
+            "description": "Same, with a passkey assertion. Run the matching options request first, hand `publicKeyOptions` to a browser or authenticator (`navigator.credentials.create/get`), and paste the resulting `PublicKeyCredential.toJSON()` into the collection variable `credentialJson`."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 204', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Passkey register options",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/passkeys/register/options",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "passkeys",
+                "register",
+                "options"
+              ],
+              "query": []
+            },
+            "description": "Needs a recent reauth (403 reauth_required otherwise)."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.collectionVariables.set('ceremonyId', j.ceremonyId);",
+                  "pm.collectionVariables.set('publicKeyOptions', JSON.stringify(j.publicKey));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Passkey register verify",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/passkeys/register/verify",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "passkeys",
+                "register",
+                "verify"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"ceremonyId\": \"{{ceremonyId}}\",\n  \"credential\": {{credentialJson}},\n  \"name\": \"Postman key\"\n}"
+            },
+            "description": "Finishes adding a passkey. Run the matching options request first, hand `publicKeyOptions` to a browser or authenticator (`navigator.credentials.create/get`), and paste the resulting `PublicKeyCredential.toJSON()` into the collection variable `credentialJson`."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 201', () => pm.response.to.have.status(201));",
+                  "const j = pm.response.json();",
+                  "pm.collectionVariables.set('passkeyId', j.id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "List passkeys",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/passkeys",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "passkeys"
+              ],
+              "query": []
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.test('has passkeys array', () => pm.expect(j.passkeys).to.be.an('array'));",
+                  "if (j.passkeys.length) { pm.collectionVariables.set('passkeyId', j.passkeys[0].id); }"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Rename passkey",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/passkeys/{{passkeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "passkeys",
+                "{{passkeyId}}"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Renamed key\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Delete passkey",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/passkeys/{{passkeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "passkeys",
+                "{{passkeyId}}"
+              ],
+              "query": []
+            },
+            "description": "Needs a recent reauth. 409 last_login_method when it is the last way to sign in."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 204', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Set password (PUT)",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/password",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "password"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"currentPassword\": \"{{password}}\",\n  \"newPassword\": \"{{newPassword}}\"\n}"
+            },
+            "description": "A passkey-only account omits currentPassword and needs a recent reauth instead."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 204', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Remove password (passkey-only)",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/password",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "password"
+              ],
+              "query": []
+            },
+            "description": "Needs a recent reauth, at least one passkey and passwordless enabled."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 204', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Passkey login options (app)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/passkey/options",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "passkey",
+                "options"
+              ],
+              "query": []
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.collectionVariables.set('ceremonyId', j.ceremonyId);",
+                  "pm.collectionVariables.set('publicKeyOptions', JSON.stringify(j.publicKey));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Passkey login verify (app)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/passkey/verify",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "passkey",
+                "verify"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"ceremonyId\": \"{{ceremonyId}}\",\n  \"credential\": {{credentialJson}},\n  \"device\": {\n    \"name\": \"Postman\",\n    \"platform\": \"desktop\",\n    \"appVersion\": \"1.0.0\"\n  }\n}"
+            },
+            "description": "Signs an app client in. Run the matching options request first, hand `publicKeyOptions` to a browser or authenticator (`navigator.credentials.create/get`), and paste the resulting `PublicKeyCredential.toJSON()` into the collection variable `credentialJson`.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.collectionVariables.set('accessToken', j.accessToken);",
+                  "pm.collectionVariables.set('refreshToken', j.refreshToken);",
+                  "if (j.device) { pm.collectionVariables.set('deviceId', j.device.id); }"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Passkey signup options (app)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/register/passkey/options",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "register",
+                "passkey",
+                "options"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{username}}\",\n  \"email\": null,\n  \"inviteCode\": \"{{inviteCode}}\",\n  \"setupCode\": null\n}"
+            },
+            "description": "Creates an account without a password. Needs passwordless enabled; honours the registration policy.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.collectionVariables.set('ceremonyId', j.ceremonyId);",
+                  "pm.collectionVariables.set('publicKeyOptions', JSON.stringify(j.publicKey));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Passkey signup verify (app)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/register/passkey/verify",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "register",
+                "passkey",
+                "verify"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"ceremonyId\": \"{{ceremonyId}}\",\n  \"credential\": {{credentialJson}},\n  \"name\": \"Postman key\",\n  \"inviteCode\": \"{{inviteCode}}\",\n  \"setupCode\": null,\n  \"device\": {\n    \"name\": \"Postman\",\n    \"platform\": \"desktop\",\n    \"appVersion\": \"1.0.0\"\n  }\n}"
+            },
+            "description": "Finishes the passkey-only registration. Resend inviteCode / setupCode: they are consumed here. Run the matching options request first, hand `publicKeyOptions` to a browser or authenticator (`navigator.credentials.create/get`), and paste the resulting `PublicKeyCredential.toJSON()` into the collection variable `credentialJson`.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 201', () => pm.response.to.have.status(201));",
+                  "const j = pm.response.json();",
+                  "pm.collectionVariables.set('accessToken', j.accessToken);",
+                  "pm.collectionVariables.set('refreshToken', j.refreshToken);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "App hand-off complete (web page)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/web/app-auth/complete",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "web",
+                "app-auth",
+                "complete"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"intent\": \"login\",\n  \"redirectUri\": \"{{appRedirectUri}}\",\n  \"codeChallenge\": \"{{appCodeChallenge}}\",\n  \"state\": \"postman-state\",\n  \"device\": {\n    \"installationId\": \"{{installationId}}\",\n    \"name\": \"Postman app\",\n    \"platform\": \"desktop\",\n    \"appVersion\": \"1.0.0\"\n  }\n}"
+            },
+            "description": "Called by the /app-auth page after a sign-in in that page (the session must be confirmed within 5 minutes). redirectUri is shinsou://auth/callback or http://127.0.0.1:<port>/callback. enroll, prf and reauth also need ceremonyId + credential (an assertion from /web/reauth/options) prf needs sealedPrf, and reauth must not carry sealedPrf. Stores the code in {{appCode}} and the PKCE verifier in {{appCodeVerifier}}. Passkey assertions must come from reauth options with intent app_auth. The issued code is bound to this browser session: signing it out (logout, revoke, password change, recovery) makes the code unredeemable. The device here carries the installation id only (never the secret; a secret member is ignored whatever its type). The browser page removes the device parameter from the address before the router starts. Known limitation: reloading the /app-auth page loses the hand-off (the device parameter was removed from the address); the app has to open it again."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Only when the variable is set: an unset one would be sent as the literal {{installationId}}.",
+                  "const body = JSON.parse(pm.request.body.raw);",
+                  "if (!pm.collectionVariables.get('installationId')) delete body.device.installationId; else body.device.installationId = pm.collectionVariables.get('installationId');",
+                  "pm.request.body.raw = JSON.stringify(body, null, 2);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const u = new URL(pm.response.json().redirectUrl);",
+                  "pm.collectionVariables.set('appCode', u.searchParams.get('code'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "App hand-off token exchange",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/app/token",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "app",
+                "token"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"code\": \"{{appCode}}\",\n  \"code_verifier\": \"{{appCodeVerifier}}\",\n  \"redirect_uri\": \"{{appRedirectUri}}\"\n}"
+            },
+            "description": "Exchanges the one-time code (60 seconds, single use, PKCE S256). login and register answer a session (and sealedPrf/credentialId when present); enroll, prf and reauth need the bearer token of the same account and create no session: enroll and prf answer only intent, sealedPrf and credentialId; reauth sets reauth_at on the bearer's device and answers {intent:'reauth', ok:true}. Wrong verifier, redirect, expired or used: 400 invalid_grant. login/register answer a Session (with userId and sessionId) plus intent. Optional body field installationSecret (43 characters of base64url, the app's installation secret): the exchange claims the earlier device only with it. Omit the field (or null) for a new installation; a wrong secret also gives a new device; a malformed string, the empty string or a non-string value is 422 (the code is not burned). The address-bar hand-off never carries the secret. The answer carries refreshGraceSeconds.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Adds the secret only when the variable is set.",
+                  "const sec = pm.collectionVariables.get('installationSecret');",
+                  "const body = JSON.parse(pm.request.body.raw);",
+                  "if (sec) body.installationSecret = sec;",
+                  "pm.request.body.raw = JSON.stringify(body, null, 2);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "App hand-off complete (reauth, web page)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/web/app-auth/complete",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "web",
+                "app-auth",
+                "complete"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"intent\": \"reauth\",\n  \"redirectUri\": \"{{appRedirectUri}}\",\n  \"codeChallenge\": \"{{appCodeChallenge}}\",\n  \"state\": \"postman-state\",\n  \"device\": {\n    \"installationId\": \"{{installationId}}\",\n    \"name\": \"Postman app\",\n    \"platform\": \"desktop\",\n    \"appVersion\": \"1.0.0\"\n  },\n  \"ceremonyId\": \"{{ceremonyId}}\",\n  \"credential\": {{credentialJson}}\n}"
+            },
+            "description": "reauth: the page sends a passkey assertion from /web/reauth/options (ceremonyId + credential; run /web/reauth/options first with intent app_auth and paste the assertion into credentialJson) and no sealedPrf (422 if present) and no epk. The assertion is the confirmation. Stores the code in {{appCode}}; redeem it with the bearer token of the same account (App hand-off token exchange (reauth, bearer)). The device here is AppAuthCompleteDevice: it carries the installation id only (never the secret; a secret member is ignored whatever its type). The browser page removes the device parameter from the address before the router starts, so reloading the page loses the hand-off and the app must open it again."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Only when the variable is set: an unset one would be sent as the literal {{installationId}}.",
+                  "const body = JSON.parse(pm.request.body.raw);",
+                  "if (!pm.collectionVariables.get('installationId')) delete body.device.installationId; else body.device.installationId = pm.collectionVariables.get('installationId');",
+                  "pm.request.body.raw = JSON.stringify(body, null, 2);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const u = new URL(pm.response.json().redirectUrl);",
+                  "pm.collectionVariables.set('appCode', u.searchParams.get('code'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "App hand-off token exchange (reauth, bearer)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/app/token",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "app",
+                "token"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"code\": \"{{appCode}}\",\n  \"code_verifier\": \"{{appCodeVerifier}}\",\n  \"redirect_uri\": \"{{appRedirectUri}}\"\n}"
+            },
+            "description": "intent=reauth: needs the bearer token of the same account (401 without, another account 400 invalid_grant). Creates no session; sets reauth_at on the bearer's device and answers {\"intent\":\"reauth\",\"ok\":true}. Optional body field installationSecret (43 characters of base64url, the app's installation secret): the exchange claims the earlier device only with it. Omit the field (or null) for a new installation; a wrong secret also gives a new device; a malformed string, the empty string or a non-string value is 422 (the code is not burned). The address-bar hand-off never carries the secret. The answer carries refreshGraceSeconds."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Adds the secret only when the variable is set.",
+                  "const sec = pm.collectionVariables.get('installationSecret');",
+                  "const body = JSON.parse(pm.request.body.raw);",
+                  "if (sec) body.installationSecret = sec;",
+                  "pm.request.body.raw = JSON.stringify(body, null, 2);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('reauth ok', () => { const j = pm.response.json(); pm.expect(j.intent).to.eql('reauth'); pm.expect(j.ok).to.eql(true); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Redeem recovery link",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/recovery/redeem",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "recovery",
+                "redeem"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"token\": \"{{recoveryToken}}\",\n  \"newPassword\": \"{{newPassword}}\"\n}"
+            },
+            "description": "Sets a password with an administrator's recovery link, signs the account out everywhere.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 204', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "E2EE",
+      "description": "End-to-end encryption (docs/spec/e2ee.md): state, mode transitions, keyring, device hand-off and disclosures. The keyring, envelopes and sealed keys are produced by the app (or the reference implementation in internal/e2ee); the placeholders {{keyringJson}}, {{handoffPublicKey}} and {{handoffSealed}} must be replaced with real values. Transition and reset need a recent reauth.",
+      "item": [
+        {
+          "name": "Get E2EE state",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/e2ee",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "e2ee"
+              ],
+              "query": []
+            },
+            "description": "Encryption mode, epoch, keyring, keyring version (also the ETag), lastResetEpoch (the epoch the account got from its latest reset, 0 if never: a device whose last synced epoch is below it knows a reset happened in between), the instance policy and transition (the account's staging transition summary {id, to, epoch, deviceName, own, createdAt, expiresAt}, or null). Stores keyringVersion and epoch."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const b = pm.response.json();",
+                  "pm.test('has state', () => pm.expect(b).to.have.keys(['encryption','epoch','keyring','keyringVersion','lastResetEpoch','policy','transition']));",
+                  "pm.collectionVariables.set('e2eeEpoch', String(b.epoch));",
+                  "pm.collectionVariables.set('keyringVersion', String(b.keyringVersion));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Start transition (switch mode / rotate key)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/e2ee/transitions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "e2ee",
+                "transitions"
+              ],
+              "query": []
+            },
+            "description": "Starts a staged transition (docs/spec/e2ee.md section 10.3). Needs a recent reauth (Passkeys > Reauth) unless this repeats an earlier start with the same id and content (then 200 with the transition, whatever its state). The client generates transitionId (a UUID) and must store it and the new account key BEFORE sending. fromEpoch must equal the current epoch (409 epoch_conflict); 'to' = none needs 'keyring': null, otherwise the keyring draft is built by the app: epoch = fromEpoch + 1, mode = to, at least one recovery wrap (section 5). One staging transition per account (409 transition_in_progress with the summary in the error body); same id, other content: 409 transition_id_conflict. The old data is untouched until the commit. Replace the quoted placeholders with real values before sending. Stores transitionId. The id is scoped to your account. A repeat with the same device, to, fromEpoch and keyring answers 200 even after the keyring draft lost a prf wrap to a deleted passkey.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"id\": \"{{transitionId}}\",\n  \"to\": \"e2ee_blinded\",\n  \"fromEpoch\": \"{{e2eeEpoch}}\",\n  \"keyring\": \"{{keyringJson}}\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('201 started, 200 repeat, or a refusal', () => pm.expect([200, 201, 403, 409, 422]).to.include(pm.response.code));",
+                  "if ([200, 201].includes(pm.response.code)) { const b = pm.response.json();",
+                  "  pm.test('transition object', () => pm.expect(b).to.have.keys(['id','state','from','to','fromEpoch','epoch','deviceId','deviceName','createdAt','expiresAt','closedAt','progress','result']));",
+                  "  pm.collectionVariables.set('transitionId', b.id);",
+                  "  pm.test('staging after a first start', () => { if (pm.response.code === 201) pm.expect(b.state).to.eql('staging'); }); }",
+                  "else { const e = pm.response.json().error; pm.test('error has a code', () => pm.expect(e.code).to.be.a('string')); }"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get transition",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/e2ee/transitions/{{transitionId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "e2ee",
+                "transitions",
+                "{{transitionId}}"
+              ],
+              "query": []
+            },
+            "description": "The transition object (state staging | committed | aborted | expired; progress only while staging; result only when committed). Any device of the account may ask. Closed transitions are kept 30 days, then 404: decide from GET /me/e2ee (docs/spec/e2ee.md section 10.3.8). A staging transition past its expiry reads as expired."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const b = pm.response.json();",
+                  "pm.test('state is known', () => pm.expect(['staging', 'committed', 'aborted', 'expired']).to.include(b.state));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Transition source (records to convert)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/e2ee/transitions/{{transitionId}}/source?after={{sourceAfter}}&limit=500&pending=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "e2ee",
+                "transitions",
+                "{{transitionId}}",
+                "source"
+              ],
+              "query": [
+                {
+                  "key": "after",
+                  "value": "{{sourceAfter}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "500"
+                },
+                {
+                  "key": "pending",
+                  "value": "true"
+                }
+              ]
+            },
+            "description": "Only the device that started the transition. The account's current records (old epoch, tombstones included, same format as Changes) with seq > after, ascending, at most 500 per page. pending=true (default) lists only the records that have no staged record or a stale one, so after a transition_incomplete commit a rerun from after=0 returns just what changed. Not subject to the sync/* header, policy or 410 checks: a setup-required account reads its plaintext snapshot here. 409 transition_closed (with state) when the transition is not staging. Stores nextAfter as sourceAfter."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const b = pm.response.json();",
+                  "pm.test('page shape', () => pm.expect(b).to.have.keys(['records', 'nextAfter', 'hasMore']));",
+                  "pm.collectionVariables.set('sourceAfter', String(b.nextAfter));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Stage records",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/e2ee/transitions/{{transitionId}}/records",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "e2ee",
+                "transitions",
+                "{{transitionId}}",
+                "records"
+              ],
+              "query": []
+            },
+            "description": "Only the device that started the transition. Uploads the complete new-epoch state of source records (not increments): fields are envelopes of epoch fromEpoch + 1 (any JSON when leaving encryption), clocks / deleted / cleared must match the source, and for a blinded target the reserved ident field carries the standard key and work. 'omit': true leaves a record out of the new epoch (the user must confirm it first); 'omitFields' lists source fields left out. Works are only for records that leave a blinded account. At most 500 records and 500 works, 4 MiB. Repeating a source overwrites its staged record. Per-record results: staged, omitted, stale, source_missing, rejected:<invalid_record|missing_clock|invalid_clock|clock_skew|invalid_key|unknown_work|e2ee_plaintext|e2ee_epoch|e2ee_key|metadata_mismatch|key_conflict|too_large>. 413 staging_quota (body: stagedBytes, maxStagedBytes) stores nothing. Replace the placeholder records with real ones from the source.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"works\": [],\n  \"records\": [\n    {\n      \"source\": { \"kind\": \"setting\", \"key\": \"theme\", \"seq\": 1 },\n      \"key\": \"theme\",\n      \"fields\": { \"value\": \"e1.1.<envelope>\" },\n      \"clocks\": { \"value\": \"{{clock}}\" }\n    },\n    {\n      \"source\": { \"kind\": \"setting\", \"key\": \"gone\", \"seq\": 2 },\n      \"omit\": true\n    }\n  ]\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 or a refusal', () => pm.expect([200, 409, 413, 422]).to.include(pm.response.code));",
+                  "if (pm.response.code === 200) { const b = pm.response.json();",
+                  "  pm.test('one result per record', () => { pm.expect(b.results).to.be.an('array'); pm.expect(b.progress).to.have.keys(['sourceRecords', 'staged', 'omitted', 'omittedFields', 'pending', 'stagedBytes', 'maxStagedBytes']); });",
+                  "  pm.test('results are known', () => b.results.forEach(r => pm.expect(r.result).to.match(/^(staged|omitted|stale|source_missing|rejected:[a-z_]+)$/))); }",
+                  "else { const e = pm.response.json().error; pm.test('error has a code', () => pm.expect(['transition_closed', 'epoch_conflict', 'staging_quota', 'payload_too_large', 'e2ee_key', 'validation_failed']).to.include(e.code)); }"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Commit transition",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/e2ee/transitions/{{transitionId}}/commit",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "e2ee",
+                "transitions",
+                "{{transitionId}}",
+                "commit"
+              ],
+              "query": []
+            },
+            "description": "Only the device that started the transition; no recent reauth. 'omitted' and 'omittedFields' are the counts the user confirmed; they must equal the staged ones (409 omitted_mismatch, carrying the actual numbers). One transaction under the user lock: every source record must have a staged record made from its current seq (409 transition_incomplete with missing, stale, seq and up to 100 samples: stage the pending ones and commit again, at most 5 times), then the records are replaced, sync_epoch = fromEpoch + 1, the keyring is swapped and every other device gets 410 resync_required. Repeating a commit that already succeeded returns the saved result. Also: 409 transition_closed (with state), 409 epoch_conflict, 403 e2ee_policy, 422 invalid_keyring. Stores epoch, mode, keyringVersion and syncSeq.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"omitted\": 0,\n  \"omittedFields\": 0\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 or a refusal', () => pm.expect([200, 403, 409, 422]).to.include(pm.response.code));",
+                  "if (pm.response.code === 200) { const b = pm.response.json();",
+                  "  pm.test('result', () => pm.expect(b).to.have.keys(['encryption', 'epoch', 'keyringVersion', 'seq', 'lastResetEpoch']));",
+                  "  pm.collectionVariables.set('e2eeEpoch', String(b.epoch));",
+                  "  pm.collectionVariables.set('e2eeMode', b.encryption);",
+                  "  pm.collectionVariables.set('keyringVersion', String(b.keyringVersion));",
+                  "  pm.collectionVariables.set('syncSeq', String(b.seq)); }",
+                  "else { const e = pm.response.json().error; pm.test('error has a code', () => pm.expect(['transition_closed', 'epoch_conflict', 'e2ee_policy', 'transition_incomplete', 'omitted_mismatch', 'invalid_keyring', 'validation_failed']).to.include(e.code)); }"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Abort transition",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/e2ee/transitions/{{transitionId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "e2ee",
+                "transitions",
+                "{{transitionId}}"
+              ],
+              "query": []
+            },
+            "description": "Any device of the account may abort a staging transition, without a recent reauth; the staged data is deleted and no data is lost. Already aborted or expired: 204 (idempotent). Already committed: 409 transition_closed."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('204 aborted, or committed (409)', () => pm.expect([204, 409]).to.include(pm.response.code));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Update keyring",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "If-Match",
+                "value": "\"{{keyringVersion}}\""
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/e2ee/keyring",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "e2ee",
+                "keyring"
+              ],
+              "query": []
+            },
+            "description": "Replaces the whole keyring. If-Match is the keyringVersion in quotes (412 keyring_conflict, 428 without it). Removing or changing a wrap needs a recent reauth.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{keyringJson}}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "pm.collectionVariables.set('keyringVersion', String(pm.response.json().keyringVersion));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reset (lost all keys)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/e2ee/reset",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "e2ee",
+                "reset"
+              ],
+              "query": []
+            },
+            "description": "Needs a recent reauth (not for a repeat). fromEpoch (required) is the epoch the client believes the account is at; any other current epoch is 409 epoch_conflict (body: epoch) and nothing is deleted. Clears the synced data and the keyring without staging, deletes every transition of the account (their clients then get 404) and returns the account to encryption = none (on a required instance it then waits for a new setup: sync/* answer 409 e2ee_setup_required until a transition from the empty source commits). The response carries seq and lastResetEpoch (= the new epoch). Repeating the same request after a lost response returns the saved result (200) while the epoch has not moved since; once anything moved it, the repeat is 409 and the new data is untouched. The 410 body and the stream event e2ee_transition (reset: true) tell other devices about it.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"confirm\": \"DELETE-SYNC-DATA\",\n  \"fromEpoch\": \"{{e2eeEpoch}}\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 or a refusal', () => pm.expect([200, 403, 409, 422]).to.include(pm.response.code));",
+                  "if (pm.response.code === 200) { const b = pm.response.json(); pm.test('result', () => pm.expect(b).to.have.keys(['encryption', 'epoch', 'keyringVersion', 'seq', 'lastResetEpoch'])); pm.test('reset epoch', () => pm.expect(b.lastResetEpoch).to.eql(b.epoch)); pm.collectionVariables.set('e2eeEpoch', String(b.epoch)); }",
+                  "else { const e = pm.response.json().error; pm.test('error has a code', () => pm.expect(['reauth_required', 'epoch_conflict', 'validation_failed']).to.include(e.code)); }"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Create hand-off request (new device)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/e2ee/handoffs",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "e2ee",
+                "handoffs"
+              ],
+              "query": []
+            },
+            "description": "publicKey is the base64url (no padding) X25519 public key of the new device. Valid 10 minutes, at most 3 open requests; the account's streams receive {\"event\":\"e2ee_handoff\"}.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"publicKey\": \"{{handoffPublicKey}}\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 201', () => pm.response.to.have.status(201));",
+                  "const b = pm.response.json();",
+                  "pm.collectionVariables.set('handoffId', b.id);",
+                  "pm.test('sas has six digits', () => pm.expect(b.sas).to.match(/^[0-9]{6}$/));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "List hand-off requests (old device)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/e2ee/handoffs",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "e2ee",
+                "handoffs"
+              ],
+              "query": []
+            },
+            "description": "Open requests nobody has answered yet. Lists requests created by another device of the account; the creating device does not see its own."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('has handoffs', () => pm.expect(pm.response.json().handoffs).to.be.an('array'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Deliver hand-off (old device)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/e2ee/handoffs/{{handoffId}}/deliver",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "e2ee",
+                "handoffs",
+                "{{handoffId}}",
+                "deliver"
+              ],
+              "query": []
+            },
+            "description": "sealed is the base64url crypto_box_seal of the account key for the new device's public key (docs/spec/e2ee.md section 8). Works once. Another device of the account answers; the creating device cannot (404).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sealed\": \"{{handoffSealed}}\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 204', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Poll hand-off (new device)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/e2ee/handoffs/{{handoffId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "e2ee",
+                "handoffs",
+                "{{handoffId}}"
+              ],
+              "query": []
+            },
+            "description": "pending, delivered (with sealed; the request is deleted) or expired. Only the device that created the request can poll and take it; any other session of the account gets status expired and deletes nothing."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('has status', () => pm.expect(['pending','delivered','expired']).to.include(pm.response.json().status));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Disclose work (blinded account)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/works/disclose",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "works",
+                "disclose"
+              ],
+              "query": []
+            },
+            "description": "Lets a blinded account share or review a work. 409 e2ee_not_blinded for other accounts, 403 e2ee_social_disabled when the instance turned it off.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"work\": {\n    \"keyVersion\": 1,\n    \"packageId\": \"{{packageId}}\",\n    \"sourceId\": \"{{sourceId}}\",\n    \"remoteId\": \"{{remoteId}}\",\n    \"hash\": \"{{workHash}}\",\n    \"title\": \"Disclosed work\",\n    \"contentKind\": \"novel\"\n  }\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('hash returned', () => pm.expect(pm.response.json().hash).to.be.a('string'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "List disclosures",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/disclosures",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "disclosures"
+              ],
+              "query": []
+            },
+            "description": "Works the account disclosed."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('has disclosures', () => pm.expect(pm.response.json().disclosures).to.be.an('array'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Withdraw disclosure",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/me/disclosures/{{workHash}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "me",
+                "disclosures",
+                "{{workHash}}"
+              ],
+              "query": []
+            },
+            "description": "Reviews already written stay but can no longer be edited."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 204', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Push (encrypted account)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Shinsou-E2EE",
+                "value": "1"
+              },
+              {
+                "key": "Shinsou-E2EE-Epoch",
+                "value": "{{e2eeMode}}:{{e2eeEpoch}}",
+                "description": "Optional state precondition <mode>:<epoch> (none:0, e2ee:3, e2ee_blinded:4). A different current state answers 409 e2ee_state_mismatch with the current encryption and epoch, and nothing is written (docs/spec/e2ee.md section 9)."
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/sync/push",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "sync",
+                "push"
+              ],
+              "query": []
+            },
+            "description": "Same as Sync > Push plus the Shinsou-E2EE: 1 header. Field values must be envelopes e1.<epoch>.<base64url>; a blinded account uses blinded keys and sends no works, work or unitRemoteId (docs/spec/e2ee.md sections 3, 4 and 9). Fill records with the app's ciphertext. Sends Shinsou-E2EE-Epoch with the mode and epoch the app believes; on 409 e2ee_state_mismatch read GET /me/e2ee again. With Shinsou-E2EE-Epoch the state is checked before the body is read (409 e2ee_state_mismatch, body not read). Encrypted accounts: fields up to 131072 bytes encoded, 64 ordinary fields not counting ident (ident plaintext <= 49152 bytes). A live blinded record without ident is rejected:e2ee_key (first push, changed work, revival). Shinsou-E2EE-Epoch is required on a push into an account whose epoch is above 0 (409 e2ee_state_mismatch without it); at epoch 0 it stays optional. Results are matched to the request's records by position (array order), not by (kind, key); a key the database cannot hold is echoed with U+FFFD.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"batchId\": \"{{$guid}}\",\n  \"since\": \"{{since}}\",\n  \"records\": []\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 or the state changed (409 e2ee_state_mismatch)', () => pm.expect([200, 409]).to.include(pm.response.code));",
+                  "if (pm.response.code === 409) { const e = pm.response.json().error; pm.test('mismatch carries the current state', () => { pm.expect(e.code).to.eql('e2ee_state_mismatch'); pm.expect(e).to.have.property('encryption'); pm.expect(e).to.have.property('epoch'); }); }"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Push with a stale state (expects 409 e2ee_state_mismatch)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Shinsou-E2EE",
+                "value": "1"
+              },
+              {
+                "key": "Shinsou-E2EE-Epoch",
+                "value": "none:0",
+                "description": "Optional state precondition <mode>:<epoch> (none:0, e2ee:3, e2ee_blinded:4). A different current state answers 409 e2ee_state_mismatch with the current encryption and epoch, and nothing is written (docs/spec/e2ee.md section 9)."
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/sync/push",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "sync",
+                "push"
+              ],
+              "query": []
+            },
+            "description": "Sends Shinsou-E2EE-Epoch: none:0 to an account that is not in that state: 409 e2ee_state_mismatch, the error body carries the current encryption and epoch, and nothing is written. Also the answer when a transition from another device commits before this push. Results are matched to the request's records by position (array order), not by (kind, key); a key the database cannot hold is echoed with U+FFFD.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"batchId\": \"{{$guid}}\",\n  \"since\": \"{{since}}\",\n  \"records\": []\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 409', () => pm.response.to.have.status(409));",
+                  "const e = pm.response.json().error;",
+                  "pm.test('e2ee_state_mismatch with the current state', () => { pm.expect(e.code).to.eql('e2ee_state_mismatch'); pm.expect(e).to.have.property('encryption'); pm.expect(e).to.have.property('epoch'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Changes (encrypted account)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Shinsou-E2EE",
+                "value": "1"
+              },
+              {
+                "key": "Shinsou-E2EE-Epoch",
+                "value": "{{e2eeMode}}:{{e2eeEpoch}}",
+                "description": "Optional state precondition <mode>:<epoch> (none:0, e2ee:3, e2ee_blinded:4). A different current state answers 409 e2ee_state_mismatch with the current encryption and epoch, and nothing is written (docs/spec/e2ee.md section 9)."
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/sync/changes?since={{since}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "sync",
+                "changes"
+              ],
+              "query": [
+                {
+                  "key": "since",
+                  "value": "{{since}}"
+                }
+              ]
+            },
+            "description": "Needs the Shinsou-E2EE: 1 header (409 e2ee_client_required without it). A 410 body carries the new epoch. Sends Shinsou-E2EE-Epoch like Push (409 e2ee_state_mismatch when the state changed). The 410 body carries epoch: compare it with the local epoch before doing a full pull; a different epoch means read GET /me/e2ee and lock instead. The response carries seq (the account's sync_seq in the same snapshot); Informational (not a precondition of the staged transition). An unencrypted account on a server that requires encryption (setup required) gets 409 e2ee_setup_required here as well; it reads its snapshot through E2EE > Transition source. This is an ordinary incremental pull (since > 0, no pull parameter): below the tombstone floor it is 410 resync_required with reason floor. A full pull is the 3-step flow in this folder (Full pull 1/3 ... catch-up), docs/spec/sync-semantics.md section 8."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 or the state changed (409 e2ee_state_mismatch)', () => pm.expect([200, 409]).to.include(pm.response.code));",
+                  "if (pm.response.code === 409) { const e = pm.response.json().error; pm.test('mismatch carries the current state', () => { pm.expect(e.code).to.eql('e2ee_state_mismatch'); pm.expect(e).to.have.property('encryption'); pm.expect(e).to.have.property('epoch'); }); }",
+                  "if (pm.response.code === 200) { const b = pm.response.json(); pm.test('page carries seq', () => pm.expect(b.seq).to.be.a('number')); if (!b.hasMore) { pm.collectionVariables.set('syncSeq', String(b.seq)); } }"
                 ]
               }
             }
@@ -820,9 +2801,9 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\",\n  \"email\": null,\n  \"inviteCode\": \"{{inviteCode}}\",\n  \"setupCode\": null,\n  \"deviceName\": null\n}"
+              "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\",\n  \"email\": null,\n  \"inviteCode\": \"{{inviteCode}}\",\n  \"setupCode\": null,\n  \"deviceName\": null,\n  \"attemptId\": \"{{$guid}}\"\n}"
             },
-            "description": "Same rules as /auth/register with platform web. The refresh token is only set as the HttpOnly cookie shinsou_refresh (Path=/api/v1/web); shinsou_csrf is the readable CSRF cookie. shinsou_device (HttpOnly, kept past sign-out) identifies the browser, so signing in again from the same cookie jar reuses its device instead of adding one. The cookies carry Secure when SHINSOU_PUBLIC_URL is https:// (or the request is TLS), and Postman only sends Secure cookies over https; for a local http server use an http:// SHINSOU_PUBLIC_URL.",
+            "description": "Same rules as /auth/register with platform web. The server creates a web session: the opaque cookie __Host-shinsou_session (HttpOnly, Secure, SameSite=Strict, Path=/) and the readable __Host-shinsou_csrf, or shinsou_session (Path=/api/v1/web, no Secure) and shinsou_csrf when SHINSOU_PUBLIC_URL is not https and the request is not TLS (Postman on an http baseUrl gets these). The cookie never changes while the session lives (idle 7 days, absolute 30 days by default). The old shinsou_refresh cookie is cleared. docs/spec/web.md section 1. shinsou_device (HttpOnly, kept past sign-out) identifies the browser, so signing in again from the same cookie jar reuses its device and ends the session the browser held before. The response carries sessionExpiresAt (the absolute limit, unix milliseconds). attemptId is a random id for this sign-in attempt (16-64 characters of A-Z a-z 0-9 - _; {{$guid}} fits): the session keeps it and the response and Web refresh answer it, so a client that lost the answer can check that the session in its cookie is the one its attempt made.",
             "auth": {
               "type": "noauth"
             }
@@ -835,12 +2816,12 @@
                 "exec": [
                   "pm.test('status 201', () => pm.response.to.have.status(201));",
                   "const j = pm.response.json();",
-                  "pm.test('refresh token is not in the body', () => pm.expect(j.refreshToken).to.be.undefined);",
+                  "pm.test('no refresh token in the body', () => pm.expect(j.refreshToken).to.be.undefined);",
                   "pm.collectionVariables.set('accessToken', j.accessToken);",
                   "if (j.device) { pm.collectionVariables.set('deviceId', j.device.id); }",
                   "if (j.user) { pm.collectionVariables.set('userId', j.user.id); }",
-                  "const csrf = pm.cookies.get('shinsou_csrf'); if (csrf) { pm.collectionVariables.set('csrfToken', csrf); }",
-                  "pm.test('refresh cookie is set', () => pm.expect(pm.cookies.has('shinsou_refresh')).to.be.true);"
+                  "const csrf = pm.cookies.get('__Host-shinsou_csrf') || pm.cookies.get('shinsou_csrf'); if (csrf) { pm.collectionVariables.set('csrfToken', csrf); }",
+                  "pm.test('session cookie is set', () => pm.expect(pm.cookies.has('__Host-shinsou_session') || pm.cookies.has('shinsou_session')).to.be.true);"
                 ]
               }
             }
@@ -871,9 +2852,9 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\",\n  \"deviceName\": \"Postman (web)\"\n}"
+              "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\",\n  \"deviceName\": \"Postman (web)\",\n  \"attemptId\": \"{{$guid}}\"\n}"
             },
-            "description": "Sets the same cookies as Web register.",
+            "description": "Sets the same cookies as Web register. The server creates a web session: the opaque cookie __Host-shinsou_session (HttpOnly, Secure, SameSite=Strict, Path=/) and the readable __Host-shinsou_csrf, or shinsou_session (Path=/api/v1/web, no Secure) and shinsou_csrf when SHINSOU_PUBLIC_URL is not https and the request is not TLS (Postman on an http baseUrl gets these). The cookie never changes while the session lives (idle 7 days, absolute 30 days by default). The old shinsou_refresh cookie is cleared. docs/spec/web.md section 1. The response carries userId, sessionId and sessionExpiresAt. Signing in again on the same device changes sessionId and ends the earlier access tokens; a refresh keeps it. Clients compare both after a refresh (another tab may have signed in as someone else). attemptId is a random id for this sign-in attempt (16-64 characters of A-Z a-z 0-9 - _; {{$guid}} fits): the session keeps it and the response and Web refresh answer it, so a client that lost the answer can check that the session in its cookie is the one its attempt made.",
             "auth": {
               "type": "noauth"
             }
@@ -886,12 +2867,13 @@
                 "exec": [
                   "pm.test('status 200', () => pm.response.to.have.status(200));",
                   "const j = pm.response.json();",
-                  "pm.test('refresh token is not in the body', () => pm.expect(j.refreshToken).to.be.undefined);",
+                  "pm.test('no refresh token in the body', () => pm.expect(j.refreshToken).to.be.undefined);",
                   "pm.collectionVariables.set('accessToken', j.accessToken);",
                   "if (j.device) { pm.collectionVariables.set('deviceId', j.device.id); }",
                   "if (j.user) { pm.collectionVariables.set('userId', j.user.id); }",
-                  "const csrf = pm.cookies.get('shinsou_csrf'); if (csrf) { pm.collectionVariables.set('csrfToken', csrf); }",
-                  "pm.test('refresh cookie is set', () => pm.expect(pm.cookies.has('shinsou_refresh')).to.be.true);"
+                  "const csrf = pm.cookies.get('__Host-shinsou_csrf') || pm.cookies.get('shinsou_csrf'); if (csrf) { pm.collectionVariables.set('csrfToken', csrf); }",
+                  "pm.test('session cookie is set', () => pm.expect(pm.cookies.has('__Host-shinsou_session') || pm.cookies.has('shinsou_session')).to.be.true);",
+                  "{ const b = pm.response.json(); if (pm.response.code === 200 || pm.response.code === 201) { pm.test('carries userId and sessionId', () => { pm.expect(b.userId).to.be.a('string'); pm.expect(b.sessionId).to.be.a('string'); }); } }"
                 ]
               }
             }
@@ -905,7 +2887,7 @@
               {
                 "key": "X-CSRF-Token",
                 "value": "{{csrfToken}}",
-                "description": "Value of the shinsou_csrf cookie (the pre-request script fills it from the cookie jar)."
+                "description": "Value of the csrf cookie (the pre-request script fills it from the cookie jar)."
               }
             ],
             "url": {
@@ -921,7 +2903,7 @@
               ],
               "query": []
             },
-            "description": "Exchanges the shinsou_refresh cookie for a new access token and rotates both cookies. Needs the X-CSRF-Token header (the cookie's value), otherwise 403 csrf_failed. Do not run two refreshes at the same time: a replayed cookie signs the browser out.",
+            "description": "Exchanges the web session cookie for a new access token. Nothing rotates and no cookie is written (the response has no Set-Cookie): any tab may call it any number of times, also concurrently, and there is no reuse detection. Needs the X-CSRF-Token header (the csrf cookie's value), otherwise 403 csrf_failed; a cross-site Origin or Sec-Fetch-Site is also 403. A missing or revoked session is 401 unauthorized; one past its idle (7 days) or absolute limit, or a request that only carries the old shinsou_refresh cookie, is 401 session_expired. A 401 clears the session and csrf cookies. The response carries userId, sessionId and sessionExpiresAt; clients compare userId and sessionId after a refresh (another tab may have signed in as someone else). docs/spec/web.md section 1. The response also carries attemptId (the sign-in attempt id of the session, when it had one). A refresh never writes or clears the session cookies, whatever it answers.",
             "auth": {
               "type": "noauth"
             }
@@ -932,7 +2914,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "const csrf = pm.cookies.get('shinsou_csrf') || pm.collectionVariables.get('csrfToken');",
+                  "const csrf = pm.cookies.get('__Host-shinsou_csrf') || pm.cookies.get('shinsou_csrf') || pm.collectionVariables.get('csrfToken');",
                   "if (csrf) { pm.request.headers.upsert({ key: 'X-CSRF-Token', value: csrf }); }"
                 ]
               }
@@ -945,8 +2927,111 @@
                   "pm.test('status 200', () => pm.response.to.have.status(200));",
                   "const j = pm.response.json();",
                   "pm.collectionVariables.set('accessToken', j.accessToken);",
-                  "const csrf = pm.cookies.get('shinsou_csrf'); if (csrf) { pm.collectionVariables.set('csrfToken', csrf); }",
-                  "pm.test('no refresh token in the body', () => pm.expect(j.refreshToken).to.be.undefined);"
+                  "pm.test('no cookie is written', () => pm.expect(pm.response.headers.has('Set-Cookie')).to.be.false);",
+                  "pm.test('no refresh token in the body', () => pm.expect(j.refreshToken).to.be.undefined);",
+                  "pm.test('carries userId, sessionId and sessionExpiresAt', () => { pm.expect(j.userId).to.be.a('string'); pm.expect(j.sessionId).to.be.a('string'); pm.expect(j.sessionExpiresAt).to.be.a('number'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Web refresh (second time, same cookie)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-CSRF-Token",
+                "value": "{{csrfToken}}",
+                "description": "Value of the csrf cookie (the pre-request script fills it from the cookie jar)."
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/web/refresh",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "web",
+                "refresh"
+              ],
+              "query": []
+            },
+            "description": "Sends the same refresh again with the same cookie: 200 again, a different access token (each has its own jti), still no Set-Cookie. Run it right after Web refresh.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const csrf = pm.cookies.get('__Host-shinsou_csrf') || pm.cookies.get('shinsou_csrf') || pm.collectionVariables.get('csrfToken');",
+                  "if (csrf) { pm.request.headers.upsert({ key: 'X-CSRF-Token', value: csrf }); }",
+                  "pm.collectionVariables.set('previousAccessToken', pm.collectionVariables.get('accessToken'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.collectionVariables.set('accessToken', j.accessToken);",
+                  "pm.test('no cookie is written', () => pm.expect(pm.response.headers.has('Set-Cookie')).to.be.false);",
+                  "pm.test('no refresh token in the body', () => pm.expect(j.refreshToken).to.be.undefined);",
+                  "pm.test('carries userId, sessionId and sessionExpiresAt', () => { pm.expect(j.userId).to.be.a('string'); pm.expect(j.sessionId).to.be.a('string'); pm.expect(j.sessionExpiresAt).to.be.a('number'); });",
+                  "pm.test('another access token', () => pm.expect(j.accessToken).to.not.eql(pm.collectionVariables.get('previousAccessToken')));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Web refresh (stale legacy cookie)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Cookie",
+                "value": "shinsou_refresh=legacy-token-value"
+              },
+              {
+                "key": "X-CSRF-Token",
+                "value": "anything"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/web/refresh",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "web",
+                "refresh"
+              ],
+              "query": []
+            },
+            "description": "Negative case for browsers that signed in before the upgrade: only the old shinsou_refresh cookie, no session cookie. Expected 401 session_expired, and the response clears the old cookie. Use a cookie jar without the session cookie (or run it first in a fresh jar) and set the cookie header by hand.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('401 session_expired', () => { pm.response.to.have.status(401); pm.expect(pm.response.json().error.code).to.eql('session_expired'); });"
                 ]
               }
             }
@@ -976,7 +3061,7 @@
               ],
               "query": []
             },
-            "description": "Signs the browser out and clears both cookies. Needs X-CSRF-Token when the refresh cookie is present.",
+            "description": "Signs the browser out: deletes the web session and revokes the device in one transaction, and clears the cookies (both names). Needs X-CSRF-Token when the session cookie is present. Optional JSON body {\"sessionId\"}: when it is not the device's current session nothing is done and cookies are kept (204). Run Web refresh afterwards: it is 401.",
             "auth": {
               "type": "noauth"
             }
@@ -987,7 +3072,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "const csrf = pm.cookies.get('shinsou_csrf') || pm.collectionVariables.get('csrfToken');",
+                  "const csrf = pm.cookies.get('__Host-shinsou_csrf') || pm.cookies.get('shinsou_csrf') || pm.collectionVariables.get('csrfToken');",
                   "if (csrf) { pm.request.headers.upsert({ key: 'X-CSRF-Token', value: csrf }); }"
                 ]
               }
@@ -999,6 +3084,316 @@
                 "exec": [
                   "pm.test('status 204', () => pm.response.to.have.status(204));",
                   "pm.collectionVariables.set('accessToken', '');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Web refresh (after logout)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-CSRF-Token",
+                "value": "{{csrfToken}}",
+                "description": "Value of the csrf cookie (the pre-request script fills it from the cookie jar)."
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/web/refresh",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "web",
+                "refresh"
+              ],
+              "query": []
+            },
+            "description": "After Web logout the session is gone: 401 (unauthorized), cookies cleared.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('401 after logout', () => pm.response.to.have.status(401));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Web passkey login options",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/web/passkey/options",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "web",
+                "passkey",
+                "options"
+              ],
+              "query": []
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.collectionVariables.set('ceremonyId', j.ceremonyId);",
+                  "pm.collectionVariables.set('publicKeyOptions', JSON.stringify(j.publicKey));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Web passkey login verify",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/web/passkey/verify",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "web",
+                "passkey",
+                "verify"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"ceremonyId\": \"{{ceremonyId}}\",\n  \"credential\": {{credentialJson}},\n  \"deviceName\": \"Postman (web)\"\n}"
+            },
+            "description": "Sets the same cookies as Web login. The server creates a web session: the opaque cookie __Host-shinsou_session (HttpOnly, Secure, SameSite=Strict, Path=/) and the readable __Host-shinsou_csrf, or shinsou_session (Path=/api/v1/web, no Secure) and shinsou_csrf when SHINSOU_PUBLIC_URL is not https and the request is not TLS (Postman on an http baseUrl gets these). The cookie never changes while the session lives (idle 7 days, absolute 30 days by default). The old shinsou_refresh cookie is cleared. docs/spec/web.md section 1.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.collectionVariables.set('accessToken', j.accessToken);",
+                  "const csrf = pm.cookies.get('__Host-shinsou_csrf') || pm.cookies.get('shinsou_csrf'); if (csrf) { pm.collectionVariables.set('csrfToken', csrf); }",
+                  "pm.test('session cookie is set', () => pm.expect(pm.cookies.has('__Host-shinsou_session') || pm.cookies.has('shinsou_session')).to.be.true);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Web passkey signup options",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/web/register/passkey/options",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "web",
+                "register",
+                "passkey",
+                "options"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{username}}\",\n  \"email\": null,\n  \"inviteCode\": \"{{inviteCode}}\",\n  \"setupCode\": null\n}"
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.collectionVariables.set('ceremonyId', j.ceremonyId);",
+                  "pm.collectionVariables.set('publicKeyOptions', JSON.stringify(j.publicKey));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Web passkey signup verify",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/web/register/passkey/verify",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "web",
+                "register",
+                "passkey",
+                "verify"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"ceremonyId\": \"{{ceremonyId}}\",\n  \"credential\": {{credentialJson}},\n  \"name\": \"Postman key\",\n  \"inviteCode\": \"{{inviteCode}}\",\n  \"deviceName\": \"Postman (web)\"\n}"
+            },
+            "description": "Sets the same cookies as Web register. The server creates a web session: the opaque cookie __Host-shinsou_session (HttpOnly, Secure, SameSite=Strict, Path=/) and the readable __Host-shinsou_csrf, or shinsou_session (Path=/api/v1/web, no Secure) and shinsou_csrf when SHINSOU_PUBLIC_URL is not https and the request is not TLS (Postman on an http baseUrl gets these). The cookie never changes while the session lives (idle 7 days, absolute 30 days by default). The old shinsou_refresh cookie is cleared. docs/spec/web.md section 1.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 201', () => pm.response.to.have.status(201));",
+                  "const j = pm.response.json();",
+                  "pm.collectionVariables.set('accessToken', j.accessToken);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Web reauth options",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/web/reauth/options",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "web",
+                "reauth",
+                "options"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"intent\": \"reauth\"\n}"
+            },
+            "description": " Optional body {\"intent\": \"reauth\" | \"app_auth\"} (default reauth) names what the assertion is for. The ceremony is bound to this session and intent, so another session of the account cannot finish it (400 bad_request, and the ceremony is not burned). reauth is finished at Reauth with passkey; for the /app-auth hand-off send app_auth and finish at App hand-off complete."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.collectionVariables.set('ceremonyId', j.ceremonyId);",
+                  "pm.collectionVariables.set('publicKeyOptions', JSON.stringify(j.publicKey));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Web reauth",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/web/reauth",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "web",
+                "reauth"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"password\": \"{{password}}\"\n}"
+            },
+            "description": "Password, or ceremonyId + credential for a passkey."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 204', () => pm.response.to.have.status(204));"
                 ]
               }
             }
@@ -1096,7 +3491,8 @@
                 "{{deviceId}}"
               ],
               "query": []
-            }
+            },
+            "description": " 409 conflict when the target device signed in again after the request started."
           },
           "event": [
             {
@@ -1123,6 +3519,12 @@
               {
                 "key": "Content-Type",
                 "value": "application/json"
+              },
+              {
+                "key": "Shinsou-E2EE-Epoch",
+                "value": "none:0",
+                "description": "Optional state precondition <mode>:<epoch> (none:0, e2ee:3, e2ee_blinded:4). A different current state answers 409 e2ee_state_mismatch with the current encryption and epoch, and nothing is written (docs/spec/e2ee.md section 9). Disabled by default.",
+                "disabled": true
               }
             ],
             "url": {
@@ -1138,7 +3540,7 @@
               ],
               "query": []
             },
-            "description": "Merges one library record and one unit record. 410 resync_required means: pull again with since=0.",
+            "description": "Merges one library record and one unit record. 410 resync_required: first compare the body (lastResetEpoch above the epoch last synced means a reset happened, then epoch against your own); only when neither differs pull again with since=0 and reconcile (docs/spec/e2ee.md section 10.5). Results are matched to the request's records by position (array order), not by (kind, key); a key the database cannot hold is echoed with U+FFFD.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"batchId\": \"{{batchId}}\",\n  \"since\": {{since}},\n  \"works\": [\n    {\n      \"keyVersion\": 1,\n      \"packageId\": \"{{packageId}}\",\n      \"sourceId\": \"{{sourceId}}\",\n      \"remoteId\": \"{{remoteId}}\",\n      \"hash\": \"{{workHash}}\",\n      \"title\": \"Example work\",\n      \"author\": \"Example author\",\n      \"contentKind\": \"novel\"\n    }\n  ],\n  \"records\": [\n    {\n      \"kind\": \"library\",\n      \"key\": \"{{workHash}}\",\n      \"fields\": { \"pinned\": true, \"addedAt\": 1731200000000 },\n      \"clocks\": { \"pinned\": \"{{clock}}\", \"addedAt\": \"{{clock}}\" }\n    },\n    {\n      \"kind\": \"unit\",\n      \"key\": \"{{unitHash}}\",\n      \"work\": \"{{workHash}}\",\n      \"unitRemoteId\": \"{{unitRemoteId}}\",\n      \"fields\": { \"read\": true },\n      \"clocks\": { \"read\": \"{{clock}}\" }\n    }\n  ]\n}"
@@ -1167,7 +3569,7 @@
                 "exec": [
                   "pm.test('status 200', () => pm.response.to.have.status(200));",
                   "const j = pm.response.json();",
-                  "pm.collectionVariables.set('since', 0); // keep pulling from the start in this demo",
+                  "pm.collectionVariables.set('since', 0); // demo only: a real client pulls from 0 after a 410 only when lastResetEpoch and epoch say nothing changed",
                   "pm.test('records applied or unchanged', () => j.results.every(r => ['applied','unchanged'].includes(r.result)));"
                 ]
               }
@@ -1197,7 +3599,7 @@
               ],
               "query": []
             },
-            "description": "Updates the descriptor of a work without sending records. language, sourceName and repositoryUrl describe the source: when they are null the server keeps the values it already has.",
+            "description": "Updates the descriptor of a work without sending records. language, sourceName and repositoryUrl describe the source: when they are null the server keeps the values it already has. Results are matched to the request's records by position (array order), not by (kind, key); a key the database cannot hold is echoed with U+FFFD.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"batchId\": \"{{batchId}}\",\n  \"since\": {{since}},\n  \"works\": [\n    {\n      \"keyVersion\": 1,\n      \"packageId\": \"{{packageId}}\",\n      \"sourceId\": \"{{sourceId}}\",\n      \"remoteId\": \"{{remoteId}}\",\n      \"hash\": \"{{workHash}}\",\n      \"title\": \"Example work\",\n      \"author\": \"Example author\",\n      \"contentKind\": \"novel\",\n      \"language\": \"zh-Hant\",\n      \"sourceName\": \"Example source\",\n      \"repositoryUrl\": \"https://example.org/index.json\"\n    }\n  ],\n  \"records\": []\n}"
@@ -1254,7 +3656,7 @@
               ],
               "query": []
             },
-            "description": "Pushes a package record (docs/spec/records.md, kind package): the key is the package id, the fields describe where and which version was installed. Other devices pre-install it only from repositories they already trust; trust and permission grants are never synced.",
+            "description": "Pushes a package record (docs/spec/records.md, kind package): the key is the package id, the fields describe where and which version was installed. Other devices pre-install it only from repositories they already trust; trust and permission grants are never synced. Results are matched to the request's records by position (array order), not by (kind, key); a key the database cannot hold is echoed with U+FFFD.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"batchId\": \"{{batchId}}\",\n  \"since\": 0,\n  \"records\": [\n    {\n      \"kind\": \"package\",\n      \"key\": \"{{packageId}}\",\n      \"fields\": {\n        \"repositoryUrl\": \"https://repo.example.com/index.json\",\n        \"name\": \"Example package\",\n        \"version\": \"1.2.0\",\n        \"versionCode\": 12,\n        \"signingKeyFingerprint\": \"ab:cd:ef\"\n      },\n      \"clocks\": {\n        \"repositoryUrl\": \"{{clock}}\",\n        \"name\": \"{{clock}}\",\n        \"version\": \"{{clock}}\",\n        \"versionCode\": \"{{clock}}\",\n        \"signingKeyFingerprint\": \"{{clock}}\"\n      }\n    }\n  ]\n}"
@@ -1308,7 +3710,7 @@
               ],
               "query": []
             },
-            "description": "A package key must match ^[A-Za-z0-9._~-]{1,128}$; anything else is rejected per record.",
+            "description": "A package key must match ^[A-Za-z0-9._~-]{1,128}$; anything else is rejected per record. Results are matched to the request's records by position (array order), not by (kind, key); a key the database cannot hold is echoed with U+FFFD.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"batchId\": \"{{batchId}}\",\n  \"since\": 0,\n  \"records\": [\n    {\n      \"kind\": \"package\",\n      \"key\": \"not a package/id\",\n      \"fields\": {\n        \"repositoryUrl\": \"https://repo.example.com/index.json\",\n        \"name\": \"Example package\",\n        \"version\": \"1.2.0\",\n        \"versionCode\": 12,\n        \"signingKeyFingerprint\": \"ab:cd:ef\"\n      },\n      \"clocks\": {\n        \"repositoryUrl\": \"{{clock}}\",\n        \"name\": \"{{clock}}\",\n        \"version\": \"{{clock}}\",\n        \"versionCode\": \"{{clock}}\",\n        \"signingKeyFingerprint\": \"{{clock}}\"\n      }\n    }\n  ]\n}"
@@ -1364,7 +3766,7 @@
                 }
               ]
             },
-            "description": "Pulls from the start and checks the package record pushed above."
+            "description": "Pulls from the start and checks the package record pushed above. The response carries seq (the account's sync_seq in the same snapshot); Informational (not a precondition of the staged transition). An unencrypted account on a server that requires encryption (setup required) gets 409 e2ee_setup_required here as well; it reads its snapshot through E2EE > Transition source."
           },
           "event": [
             {
@@ -1375,7 +3777,8 @@
                   "pm.test('status 200', () => pm.response.to.have.status(200));",
                   "const pkg = pm.response.json().records.find(r => r.kind === 'package' && r.key === pm.collectionVariables.get('packageId'));",
                   "pm.test('package record present', () => pm.expect(pkg).to.be.an('object'));",
-                  "pm.test('package fields synced', () => pm.expect(pkg.fields.versionCode).to.eql(12));"
+                  "pm.test('package fields synced', () => pm.expect(pkg.fields.versionCode).to.eql(12));",
+                  "if (pm.response.code === 200) { const b = pm.response.json(); pm.test('page carries seq', () => pm.expect(b.seq).to.be.a('number')); if (!b.hasMore) { pm.collectionVariables.set('syncSeq', String(b.seq)); } }"
                 ]
               }
             }
@@ -1385,7 +3788,14 @@
           "name": "Changes",
           "request": {
             "method": "GET",
-            "header": [],
+            "header": [
+              {
+                "key": "Shinsou-E2EE-Epoch",
+                "value": "none:0",
+                "description": "Optional state precondition <mode>:<epoch> (none:0, e2ee:3, e2ee_blinded:4). A different current state answers 409 e2ee_state_mismatch with the current encryption and epoch, and nothing is written (docs/spec/e2ee.md section 9). Disabled by default.",
+                "disabled": true
+              }
+            ],
             "url": {
               "raw": "{{baseUrl}}/api/v1/sync/changes?since={{since}}&limit=500",
               "host": [
@@ -1408,7 +3818,7 @@
                 }
               ]
             },
-            "description": "Stores nextSince as the new cursor."
+            "description": "Stores nextSince as the new cursor. The response carries seq (the account's sync_seq in the same snapshot); Informational (not a precondition of the staged transition). An unencrypted account on a server that requires encryption (setup required) gets 409 e2ee_setup_required here as well; it reads its snapshot through E2EE > Transition source. This is an ordinary incremental pull (since > 0, no pull parameter): below the tombstone floor it is 410 resync_required with reason floor. A full pull is the 3-step flow in this folder (Full pull 1/3 ... catch-up), docs/spec/sync-semantics.md section 8."
           },
           "event": [
             {
@@ -1418,19 +3828,33 @@
                 "exec": [
                   "pm.test('status 200', () => pm.response.to.have.status(200));",
                   "const j = pm.response.json();",
-                  "pm.collectionVariables.set('since', j.nextSince);"
+                  "pm.collectionVariables.set('since', j.nextSince);",
+                  "if (pm.response.code === 200) { const b = pm.response.json(); pm.test('page carries seq', () => pm.expect(b.seq).to.be.a('number')); if (!b.hasMore) { pm.collectionVariables.set('syncSeq', String(b.seq)); } }"
                 ]
               }
             }
           ]
         },
         {
-          "name": "Changes from the start",
+          "name": "Full pull 1/3: first snapshot page",
           "request": {
             "method": "GET",
-            "header": [],
+            "header": [
+              {
+                "key": "Shinsou-E2EE",
+                "value": "1",
+                "disabled": true,
+                "description": "Enable for an encrypted account (e2ee_client_required otherwise). Set {{e2eeMode}} and {{e2eeEpoch}} first (E2EE > state)."
+              },
+              {
+                "key": "Shinsou-E2EE-Epoch",
+                "value": "{{e2eeMode}}:{{e2eeEpoch}}",
+                "disabled": true,
+                "description": "Optional state precondition <mode>:<epoch>. A changed state answers 409 e2ee_state_mismatch first; without it a changed epoch during a pull is 410 reason epoch_changed."
+              }
+            ],
             "url": {
-              "raw": "{{baseUrl}}/api/v1/sync/changes?since=0",
+              "raw": "{{baseUrl}}/api/v1/sync/changes?since=0&limit=500",
               "host": [
                 "{{baseUrl}}"
               ],
@@ -1444,9 +3868,87 @@
                 {
                   "key": "since",
                   "value": "0"
+                },
+                {
+                  "key": "limit",
+                  "value": "500"
                 }
               ]
+            },
+            "description": "Step 1 of a full pull (docs/spec/sync-semantics.md section 8). since=0, never with pull. The server reads startSeq (the account's sync_seq) in this page's snapshot; snapshot pages hold only records with seq <= startSeq and are not checked against the floor. If hasMore is true the response carries pullCursor: stored in {{pullCursor}} with {{pullSince}} = nextSince. If hasMore is false the pull is one page: pullCheckpoint = nextSince = startSeq (stored in {{pullCheckpoint}}); go to the catch-up. Run 'Full pull 2/3' until hasMore is false, then 'Full pull 3/3'. An unencrypted account on a server that requires encryption gets 409 e2ee_setup_required; read its snapshot through E2EE > Transition source. On the last page the checkpoint is also copied to {{catchupSince}}, the since of the catch-up (step 3), which advances page by page from there; checkpoint 0 (an empty account) needs no catch-up and step 3 skips itself."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// a new pull starts here: nothing of the last round may be reused",
+                  "['pullCursor','pullSince','pullCheckpoint','catchupSince'].forEach((k) => pm.collectionVariables.set(k, ''));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const b = pm.response.json();",
+                  "pm.test('carries seq', () => pm.expect(b.seq).to.be.a('number'));",
+                  "if (b.hasMore) { pm.test('has a pullCursor', () => pm.expect(b.pullCursor).to.be.a('string')); pm.collectionVariables.set('pullCursor', b.pullCursor); pm.collectionVariables.set('pullSince', String(b.nextSince)); }",
+                  "else { pm.test('last page: checkpoint = nextSince', () => { pm.expect(b.pullCheckpoint).to.eql(b.nextSince); pm.expect(b.pullCursor).to.be.undefined; }); pm.collectionVariables.set('pullCheckpoint', String(b.pullCheckpoint)); pm.collectionVariables.set('syncSeq', String(b.seq)); }",
+                  "if (!b.hasMore) { pm.collectionVariables.set('catchupSince', String(b.pullCheckpoint)); if (b.pullCheckpoint === 0) { console.log('empty account: startSeq 0, nothing to catch up; the pull is complete'); } }"
+                ]
+              }
             }
+          ]
+        },
+        {
+          "name": "Full pull 2/3: next snapshot page",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Shinsou-E2EE",
+                "value": "1",
+                "disabled": true,
+                "description": "Enable for an encrypted account (e2ee_client_required otherwise). Set {{e2eeMode}} and {{e2eeEpoch}} first (E2EE > state)."
+              },
+              {
+                "key": "Shinsou-E2EE-Epoch",
+                "value": "{{e2eeMode}}:{{e2eeEpoch}}",
+                "disabled": true,
+                "description": "Optional state precondition <mode>:<epoch>. A changed state answers 409 e2ee_state_mismatch first; without it a changed epoch during a pull is 410 reason epoch_changed."
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/sync/changes?since={{pullSince}}&limit=500&pull={{pullCursor}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "sync",
+                "changes"
+              ],
+              "query": [
+                {
+                  "key": "since",
+                  "value": "{{pullSince}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "500"
+                },
+                {
+                  "key": "pull",
+                  "value": "{{pullCursor}}"
+                }
+              ]
+            },
+            "description": "Step 2: since = the previous page's nextSince and pull = its pullCursor (every page returns a fresh cursor). Not checked against the floor, so a tombstone cleanup in the middle of the pull does not stop it. Repeat until hasMore is false: that page has no pullCursor but pullCheckpoint = startSeq (and nextSince = startSeq), stored in {{pullCheckpoint}}. Errors: 400 pull_cursor_invalid (cursor of another pull, user, device or session, since not the cursor's next, tampered); 410 resync_required with reason pull_expired (idle 1 hour, 24 hours in all) or epoch_changed (the account was switched or reset); with Shinsou-E2EE-Epoch a changed state is 409 e2ee_state_mismatch first. On 400 or a 410 of the same epoch, start again from step 1; on another epoch or 409, re-read GET /me/e2ee (docs/spec/e2ee.md section 10.5). On the last page the checkpoint is also copied to {{catchupSince}}, the since of the catch-up (step 3), which advances page by page from there; checkpoint 0 (an empty account) needs no catch-up and step 3 skips itself."
           },
           "event": [
             {
@@ -1454,7 +3956,166 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('status 200', () => pm.response.to.have.status(200));"
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const b = pm.response.json();",
+                  "if (b.hasMore) { pm.collectionVariables.set('pullCursor', b.pullCursor); pm.collectionVariables.set('pullSince', String(b.nextSince)); }",
+                  "else { pm.test('last page: checkpoint = nextSince', () => pm.expect(b.pullCheckpoint).to.eql(b.nextSince)); pm.collectionVariables.set('pullCheckpoint', String(b.pullCheckpoint)); }",
+                  "if (!b.hasMore) { pm.collectionVariables.set('catchupSince', String(b.pullCheckpoint)); if (b.pullCheckpoint === 0) { console.log('empty account: startSeq 0, nothing to catch up; the pull is complete'); } }"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Full pull 3/3: catch-up from the checkpoint",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Shinsou-E2EE",
+                "value": "1",
+                "disabled": true,
+                "description": "Enable for an encrypted account (e2ee_client_required otherwise). Set {{e2eeMode}} and {{e2eeEpoch}} first (E2EE > state)."
+              },
+              {
+                "key": "Shinsou-E2EE-Epoch",
+                "value": "{{e2eeMode}}:{{e2eeEpoch}}",
+                "disabled": true,
+                "description": "Optional state precondition <mode>:<epoch>. A changed state answers 409 e2ee_state_mismatch first; without it a changed epoch during a pull is 410 reason epoch_changed."
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/sync/changes?since={{catchupSince}}&limit=500",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "sync",
+                "changes"
+              ],
+              "query": [
+                {
+                  "key": "since",
+                  "value": "{{catchupSince}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "500"
+                }
+              ]
+            },
+            "description": "Step 3 (the catch-up): ordinary increments from since = {{catchupSince}} (set by the last snapshot page to its pullCheckpoint, then advanced to each page's nextSince), no pull parameter, until hasMore is false: the test script runs this request again by itself while hasMore is true. It delivers what changed after the snapshot began, tombstones included. If the account was empty (pullCheckpoint 0) there is nothing to catch up from and the request is skipped: the pull completed on its first page. The ordinary floor rule applies; a catch-up that starts so late that a newer tombstone was cleaned is 410 resync_required (reason floor): pull again from step 1. Only after the catch-up ends may a client treat a record it did not see as deleted. Stores the final nextSince as {{since}}. Step 1 clears the cursor, the checkpoint and catchupSince of the previous round, so this step never continues an old pull: without a pullCheckpoint of this round it refuses to run."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const cp = pm.collectionVariables.get('pullCheckpoint');",
+                  "const cs = pm.collectionVariables.get('catchupSince');",
+                  "// the checkpoint exists only after the last snapshot page of THIS round (step 1 clears it)",
+                  "if (cp === undefined || cp === '') { throw new Error('run Full pull 1/3 and 2/3 until hasMore is false first: there is no pullCheckpoint of this round'); }",
+                  "if (cs === undefined || cs === '') { throw new Error('catchupSince is not set: run the snapshot steps first'); }",
+                  "if (cp === '0' && cs === '0') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const b = pm.response.json();",
+                  "pm.test('no cursor, no checkpoint in an increment', () => { pm.expect(b.pullCursor).to.be.undefined; pm.expect(b.pullCheckpoint).to.be.undefined; });",
+                  "pm.collectionVariables.set('catchupSince', String(b.nextSince));",
+                  "pm.collectionVariables.set('since', String(b.nextSince));",
+                  "if (b.hasMore) { pm.execution.setNextRequest(pm.info.requestName); }"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Full pull (negative): pull with since=0",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/sync/changes?since=0&pull={{pullCursor}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "sync",
+                "changes"
+              ],
+              "query": [
+                {
+                  "key": "since",
+                  "value": "0"
+                },
+                {
+                  "key": "pull",
+                  "value": "{{pullCursor}}"
+                }
+              ]
+            },
+            "description": "Negative case: pull is not allowed with since=0 (the first page of a pull never carries one): 400 pull_cursor_invalid."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('400 pull_cursor_invalid', () => { pm.response.to.have.status(400); pm.expect(pm.response.json().error.code).to.eql('pull_cursor_invalid'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Full pull (negative): cursor with another since",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/sync/changes?since=1&pull={{pullCursor}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "sync",
+                "changes"
+              ],
+              "query": [
+                {
+                  "key": "since",
+                  "value": "1"
+                },
+                {
+                  "key": "pull",
+                  "value": "{{pullCursor}}"
+                }
+              ]
+            },
+            "description": "Negative case: a cursor only works with the since of the page it was issued for ({{pullSince}}). Any other since: 400 pull_cursor_invalid. (Also 400: a tampered cursor, a cursor of another user, device or session.) Run step 1 first so {{pullCursor}} is set; if the pull is one page, there is no cursor and this is 400 as well."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('400 pull_cursor_invalid', () => { pm.response.to.have.status(400); pm.expect(pm.response.json().error.code).to.eql('pull_cursor_invalid'); });"
                 ]
               }
             }
@@ -2131,7 +4792,7 @@
                 "accept"
               ]
             },
-            "description": "Recipient only. Adds the work to the caller's library and marks the share accepted; repeatable. 409 quota_exceeded when the library is full."
+            "description": "Recipient only. Adds the work to the caller's library and marks the share accepted; repeatable. 409 quota_exceeded when the library is full. The response carries addedToLibrary: true when the server wrote the library record, false for an end-to-end encrypted account (the app adds the work itself). For an encrypted account, or when the instance requires e2ee, the server writes no plaintext record: addedToLibrary is false and the app adds the work itself."
           },
           "event": [
             {
@@ -2140,7 +4801,8 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('status 200', () => pm.response.to.have.status(200));",
-                  "pm.test('accepted', () => pm.expect(pm.response.json().status).to.eql('accepted'));"
+                  "pm.test('accepted', () => pm.expect(pm.response.json().status).to.eql('accepted'));",
+                  "pm.test('addedToLibrary is a boolean', () => pm.expect(pm.response.json().addedToLibrary).to.be.a('boolean'));"
                 ]
               }
             }
@@ -3723,6 +6385,47 @@
           ]
         },
         {
+          "name": "Update settings (require E2EE)",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/admin/settings",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "admin",
+                "settings"
+              ],
+              "query": []
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"e2ee\": \"required\",\n  \"confirm\": true\n}"
+            },
+            "description": "Switching e2ee to required answers 409 confirmation_required (with affectedUsers) until confirm is true, and writes the audit entry settings.e2ee_required. Other keys: e2eeBlinding (user|required|disabled), e2eeSocial (disclose|disabled). Setting passkeys to disabled while passkey-only accounts exist needs force: true (409 passkey_only_users_exist)."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200 or 409', () => pm.expect([200, 409]).to.include(pm.response.code));"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "Audit log",
           "request": {
             "method": "GET",
@@ -3758,6 +6461,76 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Issue recovery link",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/admin/users/{{targetUserId}}/recovery-link",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "admin",
+                "users",
+                "{{targetUserId}}",
+                "recovery-link"
+              ],
+              "query": []
+            },
+            "description": "One-time link valid for 24 hours; the token is shown once. Also: shinsou-server admin recovery-link <username>."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 201', () => pm.response.to.have.status(201));",
+                  "const j = pm.response.json();",
+                  "pm.collectionVariables.set('recoveryToken', j.token);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Accept changed passkey RP ID",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/admin/passkeys/rp-id/accept",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "admin",
+                "passkeys",
+                "rp-id",
+                "accept"
+              ],
+              "query": []
+            },
+            "description": "After PUBLIC_URL moved to another host (overview.passkeys.rpIdChanged)."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 204', () => pm.response.to.have.status(204));"
                 ]
               }
             }

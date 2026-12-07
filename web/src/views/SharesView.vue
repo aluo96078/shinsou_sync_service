@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { acceptShare, deleteShare, dismissShare, listShares } from '@/api/endpoints'
-import type { Share, SharePage, ShareStatus } from '@/api/types'
+import type { AcceptedShare, Share, SharePage, ShareStatus } from '@/api/types'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import CoverImage from '@/components/CoverImage.vue'
 import ErrorNote from '@/components/ErrorNote.vue'
@@ -10,6 +10,7 @@ import SocialGate from '@/components/SocialGate.vue'
 import SocialLayout from '@/components/SocialLayout.vue'
 import { formatDateTime, t } from '@/i18n'
 import { safeHttpUrl } from '@/lib/redirect'
+import { acceptedNotice } from '@/lib/shareNotice'
 import { useAction } from '@/lib/useAction'
 import { useGate } from '@/lib/useGate'
 import { refreshPendingShares } from '@/stores/shares'
@@ -88,7 +89,7 @@ async function answer(share: Share, accept: boolean): Promise<void> {
   const updated = await action.run(() => (accept ? acceptShare(share.id) : dismissShare(share.id)))
   busyId.value = null
   if (!updated) return
-  notice.value = accept ? t('shares.accepted', { title: updated.work.title }) : t('shares.dismissed')
+  notice.value = accept ? acceptedNotice(updated as AcceptedShare) : t('shares.dismissed')
   await Promise.all([load(), refreshPendingShares()])
 }
 

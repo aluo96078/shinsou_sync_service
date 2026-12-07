@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/aluo96078/shinsou_sync_service/internal/apierr"
 	"github.com/aluo96078/shinsou_sync_service/internal/auth"
@@ -20,12 +22,28 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request, p *auth.Prin
 		writeAPIError(w, tooMany(wait))
 		return
 	}
+	client, err := syncClient(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	// The state precondition is checked before the body is read (docs/spec/e2ee.md section 9).
+	if err := s.sync.PrecheckPush(r.Context(), p.UserID, client); err != nil {
+		w.Header().Set("Connection", "close")
+		s.fail(w, r, err)
+		return
+	}
 	var req syncsvc.PushRequest
 	if err := s.decodeJSON(w, r, syncsvc.MaxBodyBytes, &req); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	resp, err := s.sync.Push(r.Context(), p.UserID, req)
+	// The session is checked again in the push transaction, under the user lock.
+	client.LockCaller = func(ctx context.Context, tx pgx.Tx) error {
+		_, err := s.auth.LockCaller(ctx, tx, p, false)
+		return err
+	}
+	resp, err := s.sync.PushFor(r.Context(), p.UserID, req, client)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -48,7 +66,14 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request, p *auth.P
 			return
 		}
 	}
-	resp, err := s.sync.Changes(r.Context(), p.UserID, since, limit)
+	client, err := syncClient(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	client.PullPresent, client.PullCursor = pullParam(r.URL.RawQuery)
+	client.DeviceID, client.SessionID = p.DeviceID, p.SessionID
+	resp, err := s.sync.ChangesFor(r.Context(), p.UserID, since, limit, client)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -73,7 +98,7 @@ func streamToken(r *http.Request) (token, subprotocol string) {
 	return "", ""
 }
 
-const streamCheckInterval = 30 * time.Second
+var streamCheckInterval = 30 * time.Second
 
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	tok, sub := streamToken(r)
@@ -112,11 +137,12 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		c.Close(websocket.StatusInternalError, "internal error")
 		return
 	}
-	send := func(seq int64) error {
+	sendRaw := func(msg string) error {
 		wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		return c.Write(wctx, websocket.MessageText, []byte(fmt.Sprintf(`{"seq":%d}`, seq)))
+		return c.Write(wctx, websocket.MessageText, []byte(msg))
 	}
+	send := func(seq int64) error { return sendRaw(fmt.Sprintf(`{"seq":%d}`, seq)) }
 	if send(cur) != nil {
 		return
 	}
@@ -130,8 +156,12 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			if send(seq) != nil {
 				return
 			}
+		case ev := <-subscription.E:
+			if sendRaw(ev) != nil {
+				return
+			}
 		case <-tick.C:
-			if ok, err := s.auth.DeviceActive(ctx, p.UserID, p.DeviceID); err == nil && !ok {
+			if ok, err := s.auth.DeviceActive(ctx, p.UserID, p.DeviceID, p.SessionID); err == nil && !ok {
 				c.Close(websocket.StatusPolicyViolation, "signed out")
 				return
 			}
@@ -179,8 +209,12 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, p *auth.Princ
 			if !emit("data: {\"seq\":%d}\n\n", seq) {
 				return
 			}
+		case ev := <-subscription.E:
+			if !emit("data: %s\n\n", ev) {
+				return
+			}
 		case <-tick.C:
-			if ok, err := s.auth.DeviceActive(ctx, p.UserID, p.DeviceID); err == nil && !ok {
+			if ok, err := s.auth.DeviceActive(ctx, p.UserID, p.DeviceID, p.SessionID); err == nil && !ok {
 				return
 			}
 			if !emit(": ping\n\n") {
@@ -188,4 +222,30 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, p *auth.Princ
 			}
 		}
 	}
+}
+
+// pullParam reads the `pull` query parameter from the raw query. present is true when any pair is
+// named pull (once, repeated, empty or with an undecodable value); cursor is its value only when
+// there is exactly one, non-empty, decodable one. Anything else leaves cursor empty, which the
+// service refuses as pull_cursor_invalid at its place in the check order (url.Values would silently
+// drop an undecodable pair and take the first of several).
+func pullParam(rawQuery string) (present bool, cursor string) {
+	n := 0
+	for _, part := range strings.Split(rawQuery, "&") {
+		k, v, _ := strings.Cut(part, "=")
+		if uk, err := url.QueryUnescape(k); err != nil || uk != "pull" {
+			continue
+		}
+		n++
+		present = true
+		if dv, err := url.QueryUnescape(v); err == nil {
+			cursor = dv
+		} else {
+			cursor = ""
+		}
+	}
+	if n != 1 {
+		cursor = ""
+	}
+	return present, cursor
 }

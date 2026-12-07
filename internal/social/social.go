@@ -23,6 +23,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/aluo96078/shinsou_sync_service/internal/apierr"
+	"github.com/aluo96078/shinsou_sync_service/internal/hlc"
+	"github.com/aluo96078/shinsou_sync_service/internal/lww"
 	"github.com/aluo96078/shinsou_sync_service/internal/syncsvc"
 )
 
@@ -114,6 +116,7 @@ type Service struct {
 	sync         *syncsvc.Service
 	enabled      func() bool
 	sharesPerDay int
+	guard        func(ctx context.Context, tx pgx.Tx, user uuid.UUID, lock func(ctx context.Context, tx pgx.Tx) error) error
 }
 
 // New creates the service. enabled reports whether sharing is switched on right now; sharesPerDay
@@ -447,9 +450,11 @@ func (s *Service) CreateShare(ctx context.Context, me, recipient uuid.UUID, hash
 			return apierr.New(http.StatusForbidden, "share_refused", "this user does not accept shares from you")
 		}
 		var workID int64
+		// The sender holds the work: a plaintext library record, or (blinded account) a disclosure.
 		err = tx.QueryRow(ctx, `select w.id from works w
-			join sync_records r on r.user_id = $1 and r.kind = 'library' and r.key = w.hash and not r.is_deleted
-			where w.hash = $2`, me, hash).Scan(&workID)
+			where w.hash = $2 and (
+				exists(select 1 from sync_records r where r.user_id = $1 and r.kind = 'library' and r.key = w.hash and not r.is_deleted)
+				or exists(select 1 from work_disclosures d where d.user_id = $1 and d.work_id = w.id))`, me, hash).Scan(&workID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return apierr.New(http.StatusUnprocessableEntity, "unknown_work", "the work is not in your library")
 		}
@@ -544,64 +549,162 @@ func (s *Service) ListShares(ctx context.Context, me uuid.UUID, sent bool, statu
 	return page, rows.Err()
 }
 
-// Accept adds the shared work to the caller's library and marks the share accepted. Only the
-// recipient can accept; repeating it is harmless.
-func (s *Service) Accept(ctx context.Context, me, id uuid.UUID) (*Share, error) {
-	sh, err := getShare(ctx, s.pool, me, id)
-	if err != nil {
-		return nil, err
-	}
-	if sh.Recipient.ID != me {
-		return nil, errNoShare()
-	}
-	if !sh.InLibrary {
-		if err := s.addToLibrary(ctx, me, sh.Work.Hash); err != nil {
-			return nil, err
+// Accept marks the share accepted and, for a plaintext account on an instance that does not
+// require encryption, adds the shared work to the caller's library. An end-to-end encrypted
+// account's library is not readable here, and on a server that requires encryption a plaintext
+// record must not be written either, so the server writes nothing (addedToLibrary is false) and
+// the app adds the work itself (docs/spec/e2ee.md section 11). addedToLibrary is true only when
+// this call wrote the library record. Only the recipient
+// can accept; repeating it is harmless.
+func (s *Service) Accept(ctx context.Context, me, id uuid.UUID, lock func(ctx context.Context, tx pgx.Tx) error) (share *Share, addedToLibrary bool, err error) {
+	var seq int64
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		// Everything below is one transaction: the authorisation (the policy for blinded accounts),
+		// the library write and the share's new state commit together or not at all. Locks: the
+		// policy lock, then the user row (inside the push), then the share row.
+		addedToLibrary, seq, share = false, 0, nil
+		if s.guard != nil {
+			if err := s.guard(ctx, tx, me, lock); err != nil {
+				return err
+			}
 		}
-	}
-	if _, err := s.pool.Exec(ctx, `update shares set status = 'accepted', responded_at = now()
-		where id = $1 and recipient_id = $2 and status <> 'accepted'`, id, me); err != nil {
-		return nil, err
-	}
-	return getShare(ctx, s.pool, me, id)
-}
-
-// addToLibrary writes a library record for the work through the ordinary push path, so the
-// merge rules, the quota and the sequence numbers are the same as for a device.
-func (s *Service) addToLibrary(ctx context.Context, me uuid.UUID, hash string) error {
-	now := time.Now().UnixMilli()
-	clock := strconv.FormatInt(now, 10) + ":0:" + serverDevice
-	fields := map[string]json.RawMessage{
-		"addedAt":      json.RawMessage(strconv.FormatInt(now, 10)),
-		"categoryIds":  json.RawMessage(`[]`),
-		"pinned":       json.RawMessage(`false`),
-		"archived":     json.RawMessage(`false`),
-		"updatePolicy": json.RawMessage(`"auto"`),
-	}
-	clocks := make(map[string]string, len(fields))
-	for k := range fields {
-		clocks[k] = clock
-	}
-	no, since := false, int64(0)
-	resp, err := s.sync.Push(ctx, me, syncsvc.PushRequest{
-		BatchID: uuid.NewString(),
-		Since:   &since,
-		Records: []syncsvc.PushRecord{{Kind: "library", Key: hash, Fields: fields, Clocks: clocks,
-			Deleted: &syncsvc.PushDeleted{Value: &no, Clock: clock}}},
+		sh, err := getShare(ctx, tx, me, id)
+		if err != nil {
+			return err
+		}
+		if sh.Recipient.ID != me {
+			return errNoShare()
+		}
+		// The server writes the plaintext library record only when the push path, which looks at the
+		// account under its row lock, says the account takes one. For an encrypted account, or on an
+		// instance that requires encryption, it refuses with ErrNotPlaintext and the share is just
+		// marked accepted: the app adds the work itself (addedToLibrary false). The library is read
+		// again under the user row lock (absentOrDeleted) and only a missing entry or a tombstone is
+		// written: an entry the user already has is never overwritten.
+		added, endSeq, err := s.addToLibrary(ctx, tx, me, sh.Work.Hash)
+		switch {
+		case err == nil:
+			addedToLibrary, seq = added, endSeq
+		case errors.Is(err, syncsvc.ErrNotPlaintext):
+		default:
+			return err
+		}
+		if _, err := tx.Exec(ctx, `update shares set status = 'accepted', responded_at = now()
+			where id = $1 and recipient_id = $2 and status <> 'accepted'`, id, me); err != nil {
+			return err
+		}
+		share, err = getShare(ctx, tx, me, id)
+		return err
 	})
 	if err != nil {
-		return err
+		return nil, false, err
 	}
-	if len(resp.Results) != 1 {
-		return errors.New("social: unexpected push result")
+	s.sync.Notify(me, seq)
+	return share, addedToLibrary, nil
+}
+
+// SetAcceptGuard installs the authorisation check Accept runs inside its transaction (the
+// end-to-end encryption social policy for blinded accounts).
+func (s *Service) SetAcceptGuard(f func(ctx context.Context, tx pgx.Tx, user uuid.UUID, lock func(ctx context.Context, tx pgx.Tx) error) error) {
+	s.guard = f
+}
+
+// addToLibrary writes a library record for the work through the ordinary push path, inside the
+// caller's transaction, so the merge rules, the quota and the sequence numbers are the same as for
+// a device. It reports whether the merge really applied and left a live record, and the sequence
+// to announce after the commit. A tombstone of the same work carries a clock that may be newer than
+// the server's wall clock; the push then loses, and the write is retried with a clock above every
+// clock of the record (HLC: max(all clocks, now) + 1) so it wins.
+func (s *Service) addToLibrary(ctx context.Context, tx pgx.Tx, me uuid.UUID, hash string) (bool, int64, error) {
+	nowMs := time.Now().UnixMilli()
+	ms, counter := nowMs, 0
+	var announce int64
+	for attempt := 0; attempt < 4; attempt++ {
+		clock := strconv.FormatInt(ms, 10) + ":" + strconv.Itoa(counter) + ":" + serverDevice
+		fields := map[string]json.RawMessage{
+			"addedAt":      json.RawMessage(strconv.FormatInt(nowMs, 10)),
+			"categoryIds":  json.RawMessage(`[]`),
+			"pinned":       json.RawMessage(`false`),
+			"archived":     json.RawMessage(`false`),
+			"updatePolicy": json.RawMessage(`"auto"`),
+		}
+		clocks := make(map[string]string, len(fields))
+		for k := range fields {
+			clocks[k] = clock
+		}
+		no, since := false, int64(0)
+		resp, endSeq, err := s.sync.PushInTx(ctx, tx, me, syncsvc.PushRequest{
+			BatchID: uuid.NewString(),
+			Since:   &since,
+			Records: []syncsvc.PushRecord{{Kind: "library", Key: hash, Fields: fields, Clocks: clocks,
+				Deleted: &syncsvc.PushDeleted{Value: &no, Clock: clock}}},
+		}, absentOrDeleted(me, hash))
+		if err != nil {
+			return false, 0, err
+		}
+		if resp == nil {
+			return false, announce, nil // a live library record exists: nothing is overwritten
+		}
+		if endSeq > announce {
+			announce = endSeq
+		}
+		if len(resp.Results) != 1 {
+			return false, 0, errors.New("social: unexpected push result")
+		}
+		res := resp.Results[0]
+		switch {
+		case res.Result == syncsvc.ResultQuotaExceeded:
+			return false, 0, apierr.New(http.StatusConflict, "quota_exceeded", "your account has no room for another library entry")
+		case strings.HasPrefix(res.Result, "rejected"):
+			return false, 0, errors.New("social: library record " + res.Result)
+		}
+		rec := res.Record
+		if rec == nil || rec.Deleted == nil || !rec.Deleted.Value {
+			return res.Result == "applied", announce, nil
+		}
+		// A tombstone won: write again above every clock the record holds. The clock must stay
+		// within the skew the merge accepts, or the write would only be rejected again.
+		next, err := hlc.Successor(hlcMax(rec, ms, counter))
+		if err != nil || next.Millis > time.Now().UnixMilli()+lww.MaxClockAhead {
+			return false, 0, apierr.New(http.StatusConflict, "conflict",
+				"this library entry was deleted with a clock too far in the future for the server to overwrite it; add it from the app instead")
+		}
+		ms, counter = next.Millis, int(next.Counter)
 	}
-	switch r := resp.Results[0].Result; {
-	case r == syncsvc.ResultQuotaExceeded:
-		return apierr.New(http.StatusConflict, "quota_exceeded", "your account has no room for another library entry")
-	case strings.HasPrefix(r, "rejected"):
-		return errors.New("social: library record " + r)
+	return false, announce, nil
+}
+
+// absentOrDeleted is the guard of the library write: under the user row lock it lets the write
+// through only when the work has no library record or only a tombstone, so an entry the user
+// already has (with its pinned, categories and archived) is never overwritten by an accept.
+func absentOrDeleted(userID uuid.UUID, hash string) func(ctx context.Context, tx pgx.Tx) (bool, error) {
+	return func(ctx context.Context, tx pgx.Tx) (bool, error) {
+		var deleted bool
+		err := tx.QueryRow(ctx, `select is_deleted from sync_records where user_id = $1 and kind = 'library' and key = $2`, userID, hash).Scan(&deleted)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return true, nil
+		}
+		return err == nil && deleted, err
 	}
-	return nil
+}
+
+func hlcMax(rec *syncsvc.SyncRecord, ms int64, counter int) hlc.Timestamp {
+	best := hlc.Timestamp{Millis: ms, Counter: int32(counter), Device: serverDevice}
+	consider := func(c string) {
+		if t, err := hlc.Parse(c); err == nil && t.Compare(best) > 0 {
+			best = t
+		}
+	}
+	for _, c := range rec.Clocks {
+		consider(c)
+	}
+	if rec.Deleted != nil {
+		consider(rec.Deleted.Clock)
+	}
+	if rec.Cleared != "" {
+		consider(rec.Cleared)
+	}
+	return best
 }
 
 // Dismiss marks an open share dismissed. Only the recipient can dismiss.

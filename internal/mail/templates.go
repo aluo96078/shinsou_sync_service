@@ -58,3 +58,49 @@ func ResetPassword(instanceName, publicURL, to, token string) Message {
 }
 
 func lines(l ...string) string { return strings.Join(l, "\n") + "\n" }
+
+// Security events a notification mail can report.
+const (
+	EventPasskeyAdded     = "passkey_added"
+	EventPasskeyRemoved   = "passkey_removed"
+	EventPasswordSet      = "password_set"
+	EventPasswordRemoved  = "password_removed"
+	EventPasswordReset    = "password_reset"
+	EventRecoveryRedeemed = "recovery_redeemed"
+)
+
+var securityText = map[string][2]string{
+	EventPasskeyAdded:     {"新增了一把 Passkey", "A passkey was added"},
+	EventPasskeyRemoved:   {"移除了一把 Passkey", "A passkey was removed"},
+	EventPasswordSet:      {"設定了登入密碼", "A password was set"},
+	EventPasswordRemoved:  {"移除了登入密碼（改為只用 Passkey 登入）", "The password was removed (the account now signs in with passkeys only)"},
+	EventPasswordReset:    {"以電子郵件重設了密碼，所有裝置已登出", "The password was reset by email and every device was signed out"},
+	EventRecoveryRedeemed: {"以管理員發出的復原連結設定了密碼，所有裝置已登出", "A password was set with an administrator's recovery link and every device was signed out"},
+}
+
+// SecurityNotice tells the owner that the sign-in methods of the account changed.
+func SecurityNotice(instanceName, to, event string) Message {
+	t, ok := securityText[event]
+	if !ok {
+		t = [2]string{"帳號的登入方式有變更", "The sign-in methods of the account changed"}
+	}
+	return Message{
+		To:      to,
+		Subject: "帳號安全通知 / Account security notice",
+		Body: lines(
+			"你好，",
+			"",
+			"你在「"+instanceName+"」的帳號："+t[0]+"。",
+			"",
+			"如果不是你本人操作，請立即登入檢查你的裝置與登入方式，並聯絡管理員。",
+			"",
+			"----",
+			"",
+			"Hello,",
+			"",
+			"Your \""+instanceName+"\" account: "+t[1]+".",
+			"",
+			"If this was not you, sign in right away, review your devices and sign-in methods, and contact the administrator.",
+		),
+	}
+}
